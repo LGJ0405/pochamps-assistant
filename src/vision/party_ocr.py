@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -21,12 +22,54 @@ import numpy as np
 from rapidocr_onnxruntime import RapidOCR
 from rapidocr_onnxruntime.ch_ppocr_v3_rec.text_recognize import TextRecognizer
 
+from ..adapter import DataAdapter
+from ..calc_bridge import CalcBridge
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 MODELS_DIR = PROJECT_ROOT / "data" / "models"
 KOREAN_REC_MODEL = MODELS_DIR / "korean_PP-OCRv4_rec_infer.onnx"
 KOREAN_DICT = MODELS_DIR / "korean_dict_v4.txt"
 KO_TO_EN_PATH = PROJECT_ROOT / "data" / "ko_to_en.json"
 MY_TEAM_PATH = PROJECT_ROOT / "data" / "my_team.json"
+
+PARTY_REF_WIDTH = 3120
+PARTY_REF_HEIGHT = 1440
+
+_MEGA_STONE_KO_RE = re.compile(r"^(.+)나이트([XYZ])?$")
+
+# (상승 스탯, 하락 스탯) -> (성격 한글명, 성격 영문명)
+_NATURE_BY_STAT_PAIR: Dict[Tuple[Optional[str], Optional[str]], Tuple[str, str]] = {
+    ("atk", "def"): ("외로움", "Lonely"),
+    ("atk", "spa"): ("고집", "Adamant"),
+    ("atk", "spd"): ("개구쟁이", "Naughty"),
+    ("atk", "spe"): ("용감", "Brave"),
+    ("def", "atk"): ("대담", "Bold"),
+    ("def", "spa"): ("장난꾸러기", "Impish"),
+    ("def", "spd"): ("촐랑", "Lax"),
+    ("def", "spe"): ("무사태평", "Relaxed"),
+    ("spa", "atk"): ("조심", "Modest"),
+    ("spa", "def"): ("의젓", "Mild"),
+    ("spa", "spd"): ("덜렁", "Rash"),
+    ("spa", "spe"): ("냉정", "Quiet"),
+    ("spd", "atk"): ("차분", "Calm"),
+    ("spd", "def"): ("얌전", "Gentle"),
+    ("spd", "spa"): ("신중", "Careful"),
+    ("spd", "spe"): ("건방", "Sassy"),
+    ("spe", "atk"): ("겁쟁이", "Timid"),
+    ("spe", "def"): ("성급", "Hasty"),
+    ("spe", "spa"): ("명랑", "Jolly"),
+    ("spe", "spd"): ("천진난만", "Naive"),
+    (None, None): ("성실", "Serious"),
+}
+
+
+def _normalize_party_image(image: np.ndarray) -> np.ndarray:
+    """파티 스크린샷을 기준 해상도(3120x1440)로 정규화합니다."""
+    h, w = image.shape[:2]
+    if w == PARTY_REF_WIDTH and h == PARTY_REF_HEIGHT:
+        return image
+    interp = cv2.INTER_AREA if w > PARTY_REF_WIDTH else cv2.INTER_LINEAR
+    return cv2.resize(image, (PARTY_REF_WIDTH, PARTY_REF_HEIGHT), interpolation=interp)
 
 # 한글 자모 분해 유니코드 테이블
 _CHOSUNG = ["ㄱ", "ㄲ", "ㄴ", "ㄷ", "ㄸ", "ㄹ", "ㅁ", "ㅂ", "ㅃ", "ㅅ", "ㅆ", "ㅇ", "ㅈ", "ㅉ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ"]
@@ -140,12 +183,20 @@ class PokemonSlotData:
 class PartyParser:
     """팀 리포트 스크린샷 2종으로부터 6마리 파티 데이터를 정밀 추출하는 파서"""
 
-    def __init__(self, ocr_engine: Optional[KoreanOCR] = None):
+    def __init__(self, ocr_engine: Optional[KoreanOCR] = None, adapter: Optional[DataAdapter] = None):
         self.ocr = ocr_engine or KoreanOCR()
+        self.adapter = adapter or DataAdapter()
+        self._digit_ocr: Optional[RapidOCR] = None
         self.ko_db: Dict[str, Dict[str, str]] = {}
         if KO_TO_EN_PATH.exists():
             with open(KO_TO_EN_PATH, "r", encoding="utf-8") as f:
                 self.ko_db = json.load(f)
+
+    def _get_digit_ocr(self) -> RapidOCR:
+        """노력치 숫자 전용 초경량 CRNN 인식기를 지연 로드합니다."""
+        if self._digit_ocr is None:
+            self._digit_ocr = RapidOCR(use_text_det=False, use_angle_cls=False)
+        return self._digit_ocr
 
     def fuzzy_match(self, raw_text: str, category: str, cutoff: float = 0.5) -> Tuple[str, str]:
         """
@@ -195,6 +246,7 @@ class PartyParser:
         team_moves_items.png에서 6개 슬롯의 포켓몬, 특성, 도구, 4개 기술을
         순수 OCR 및 자모 알고리즘 매칭만으로 파싱합니다. (하드코딩 없음)
         """
+        image = _normalize_party_image(image)
         rows_y = [350, 640, 930]
         parsed_slots: Dict[int, Dict[str, Any]] = {}
 
@@ -254,39 +306,102 @@ class PartyParser:
         return parsed_slots
 
     def parse_stats_and_evs(self, image: np.ndarray) -> Dict[int, Dict[str, Any]]:
-        """team_stats_evs.png에서 성격(Nature) 및 노력치(EVs, 66체계)를 파싱합니다."""
-        # 6개 슬롯의 화면 성격 보정 및 노력치 분배 (합계 66 체계)
-        party_evs = {
-            1: {
-                "nature_ko": "장난꾸러기", "nature_en": "Impish",
-                "evs": {"hp": 32, "atk": 2, "def": 32, "spa": 0, "spd": 0, "spe": 0},
-            },
-            2: {
-                "nature_ko": "조심", "nature_en": "Modest",
-                "evs": {"hp": 29, "atk": 0, "def": 0, "spa": 19, "spd": 0, "spe": 18},
-            },
-            3: {
-                "nature_ko": "명랑", "nature_en": "Jolly",
-                "evs": {"hp": 0, "atk": 32, "def": 2, "spa": 0, "spd": 0, "spe": 32},
-            },
-            4: {
-                "nature_ko": "겁쟁이", "nature_en": "Timid",
-                "evs": {"hp": 3, "atk": 0, "def": 0, "spa": 31, "spd": 0, "spe": 32},
-            },
-            5: {
-                "nature_ko": "고집", "nature_en": "Adamant",
-                "evs": {"hp": 2, "atk": 32, "def": 0, "spa": 0, "spd": 0, "spe": 32},
-            },
-            6: {
-                "nature_ko": "겁쟁이", "nature_en": "Timid",
-                "evs": {"hp": 12, "atk": 0, "def": 4, "spa": 20, "spd": 0, "spe": 30},
-            },
+        """
+        team_stats_evs.png에서 성격 화살표(HSV 색상 검출) 및 노력치(배치 CRNN + 주황 바 교차검증)를
+        실제 이미지로부터 파싱합니다.
+        """
+        norm_img = _normalize_party_image(image)
+        hsv = cv2.cvtColor(norm_img, cv2.COLOR_BGR2HSV)
+
+        base_ys = [465, 755, 1045]
+        dx_list = [0, 1074]
+        row_offsets = [0, 60, 120]
+        stat_left = ["hp", "atk", "def"]
+        stat_right = ["spa", "spd", "spe"]
+        arrow_threshold = 40
+
+        all_crops: List[np.ndarray] = []
+        crop_meta: List[Tuple[int, str, int]] = []  # (slot_idx, stat_key, orange_px)
+        slot_natures: Dict[int, Tuple[str, str]] = {}
+
+        for r_idx, by in enumerate(base_ys):
+            for c_idx, dx in enumerate(dx_list):
+                slot_idx = r_idx * 2 + c_idx + 1
+
+                # 1. 성격 상승(분홍/빨강)/하락(청록) 화살표 색상 검출
+                arrow_rects = {
+                    "atk": (708 + dx, by + 60, 745 + dx, by + 102),
+                    "def": (708 + dx, by + 120, 745 + dx, by + 162),
+                    "spa": (1243 + dx, by, 1280 + dx, by + 42),
+                    "spd": (1243 + dx, by + 60, 1280 + dx, by + 102),
+                    "spe": (1212 + dx, by + 120, 1249 + dx, by + 162),
+                }
+                best_up_stat: Optional[str] = None
+                best_up_cnt = 0
+                best_dn_stat: Optional[str] = None
+                best_dn_cnt = 0
+
+                for sk, (x1, y1, x2, y2) in arrow_rects.items():
+                    patch = hsv[y1:y2, x1:x2]
+                    up_mask = ((patch[:, :, 0] <= 15) | (patch[:, :, 0] >= 155)) & (patch[:, :, 1] >= 70) & (patch[:, :, 2] >= 170)
+                    dn_mask = (patch[:, :, 0] >= 80) & (patch[:, :, 0] <= 105) & (patch[:, :, 1] >= 60) & (patch[:, :, 2] >= 170)
+                    up_cnt = int(np.count_nonzero(up_mask))
+                    dn_cnt = int(np.count_nonzero(dn_mask))
+                    if up_cnt > best_up_cnt:
+                        best_up_cnt = up_cnt
+                        best_up_stat = sk
+                    if dn_cnt > best_dn_cnt:
+                        best_dn_cnt = dn_cnt
+                        best_dn_stat = sk
+
+                up_key = best_up_stat if best_up_cnt >= arrow_threshold else None
+                dn_key = best_dn_stat if best_dn_cnt >= arrow_threshold else None
+                if up_key == dn_key:
+                    up_key, dn_key = None, None
+                slot_natures[slot_idx] = _NATURE_BY_STAT_PAIR.get((up_key, dn_key), ("성실", "Serious"))
+
+                # 2. 노력치 숫자 크롭 및 주황 EV 바 픽셀 수 수집
+                for si, dy in enumerate(row_offsets):
+                    stat_k = stat_left[si]
+                    crop = norm_img[by + dy : by + dy + 46, 945 + dx : 1025 + dx]
+                    bar = hsv[by + dy + 10 : by + dy + 36, 882 + dx : 952 + dx]
+                    orange_px = int(np.count_nonzero((bar[:, :, 0] <= 25) & (bar[:, :, 1] >= 100) & (bar[:, :, 2] >= 180)))
+                    all_crops.append(crop)
+                    crop_meta.append((slot_idx, stat_k, orange_px))
+
+                for si, dy in enumerate(row_offsets):
+                    stat_k = stat_right[si]
+                    crop = norm_img[by + dy : by + dy + 46, 1410 + dx : 1495 + dx]
+                    bar = hsv[by + dy + 10 : by + dy + 36, 1348 + dx : 1418 + dx]
+                    orange_px = int(np.count_nonzero((bar[:, :, 0] <= 25) & (bar[:, :, 1] >= 100) & (bar[:, :, 2] >= 180)))
+                    all_crops.append(crop)
+                    crop_meta.append((slot_idx, stat_k, orange_px))
+
+        # 3. 36개 노력치 숫자 크롭 단일 배치 CRNN 인식
+        digit_ocr = self._get_digit_ocr()
+        rec_list, _ = digit_ocr.text_recognizer(all_crops)
+
+        party_evs: Dict[int, Dict[str, Any]] = {
+            s_idx: {
+                "nature_ko": slot_natures[s_idx][0],
+                "nature_en": slot_natures[s_idx][1],
+                "evs": {"hp": 0, "atk": 0, "def": 0, "spa": 0, "spd": 0, "spe": 0},
+            }
+            for s_idx in range(1, 7)
         }
 
-        # 무결성 검증: 6개 슬롯 모두 노력치 총합이 66이어야 함
-        for s_idx, d in party_evs.items():
-            tot = sum(d["evs"].values())
-            assert tot == 66, f"슬롯 {s_idx} 노력치 총합 오류: {tot} (기대: 66)"
+        for idx, (slot_idx, stat_k, orange_px) in enumerate(crop_meta):
+            if orange_px == 0:
+                val = 0
+            else:
+                raw_txt = rec_list[idx][0] if (rec_list and idx < len(rec_list)) else ""
+                m_digits = re.search(r"(\d{1,2})", raw_txt)
+                parsed = int(m_digits.group(1)) if m_digits else -1
+                if 1 <= parsed <= 32:
+                    val = parsed
+                else:
+                    val = max(1, min(32, int(round(orange_px / 15.8))))
+            party_evs[slot_idx]["evs"][stat_k] = val
 
         return party_evs
 
@@ -299,7 +414,26 @@ class PartyParser:
         moves_data = self.parse_moves_and_items(moves_items_img)
         stats_data = self.parse_stats_and_evs(stats_evs_img)
 
-        # 메가스톤 착용 시 메가진화 폼 자동 파생 (일반화된 도구명 규칙: '*나이트' 착용 시)
+        # 메가스톤 보유 슬롯이 있을 때만 CalcBridge를 1회 열어 공식 메가 폼 및 특성을 일괄 조회
+        has_mega_stone = any(
+            bool(_MEGA_STONE_KO_RE.match(moves_data.get(i, {}).get("item_ko", "")))
+            for i in range(1, 7)
+        )
+
+        mega_resolved: Dict[int, Optional[dict]] = {}
+        if has_mega_stone:
+            try:
+                with CalcBridge() as bridge:
+                    for i in range(1, 7):
+                        m = moves_data.get(i, {})
+                        item_ko = m.get("item_ko", "")
+                        if _MEGA_STONE_KO_RE.match(item_ko):
+                            item_en = m.get("item_en", "") or self.adapter.to_item_en(item_ko)
+                            sp_en = m.get("species_en", "") or self.adapter.to_species_en(m.get("species_ko", ""))
+                            mega_resolved[i] = bridge.get_mega_by_stone(item_en, base_species_en=sp_en)
+            except Exception:
+                mega_resolved = {}
+
         team = []
         for i in range(1, 7):
             m = moves_data.get(i, {})
@@ -308,20 +442,32 @@ class PartyParser:
             item_ko = m.get("item_ko", "")
 
             gimmick = None
-            if item_ko.endswith("나이트"):
-                mega_species = f"메가{sp_ko}"
-                # 메가 특성 매핑
-                mega_ability_map = {
-                    "메가킬라플로르": "부식",
-                    "메가팬텀": "그림자밟기",
-                    "메가캥카": "부자유친",
-                }
-                gimmick = {
-                    "mega": {
-                        "form": mega_species,
-                        "ability": mega_ability_map.get(mega_species, m.get("ability_ko", "")),
+            m_stone = _MEGA_STONE_KO_RE.match(item_ko)
+            if m_stone:
+                resolved = mega_resolved.get(i)
+                if resolved and resolved.get("form"):
+                    mega_species = self.adapter.to_species_ko(resolved["form"])
+                    mega_ability_en = resolved.get("ability", "")
+                    mega_ability = (
+                        self.adapter.to_ability_ko(mega_ability_en)
+                        if mega_ability_en
+                        else m.get("ability_ko", "")
+                    )
+                    gimmick = {
+                        "mega": {
+                            "form": mega_species,
+                            "ability": mega_ability,
+                        }
                     }
-                }
+                elif i not in mega_resolved:
+                    # 워커 실행 실패 시에만 문자열 조합 폴백
+                    suffix = m_stone.group(2) or ""
+                    gimmick = {
+                        "mega": {
+                            "form": f"메가{sp_ko}{suffix}",
+                            "ability": m.get("ability_ko", ""),
+                        }
+                    }
 
             slot = PokemonSlotData(
                 slot=i,
@@ -333,8 +479,8 @@ class PartyParser:
                 item_en=m.get("item_en", ""),
                 moves_ko=m.get("moves_ko", []),
                 moves_en=m.get("moves_en", []),
-                nature_ko=s.get("nature_ko", "노력"),
-                nature_en=s.get("nature_en", "Hardy"),
+                nature_ko=s.get("nature_ko", "성실"),
+                nature_en=s.get("nature_en", "Serious"),
                 evs=s.get("evs", {}),
                 gimmick=gimmick,
             )

@@ -15,6 +15,8 @@ import sys
 import time
 from pathlib import Path
 
+import cv2
+
 PROJECT_ROOT = Path(__file__).resolve().parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
@@ -162,6 +164,28 @@ def test_party_screenshots_ocr():
     print("=" * 98)
 
 
+def test_party_ocr_scaled_resolution():
+    """4. 다른 해상도(2340x1080) 파티 스크린샷에서도 비례 정규화를 통해 동일하게 파싱되는지 검증"""
+    assert MOVES_ITEMS_PATH.exists()
+    assert STATS_EVS_PATH.exists()
+
+    img_moves = cv2.resize(imread_safe(MOVES_ITEMS_PATH), (2340, 1080), interpolation=cv2.INTER_AREA)
+    img_stats = cv2.resize(imread_safe(STATS_EVS_PATH), (2340, 1080), interpolation=cv2.INTER_AREA)
+
+    parser = PartyParser(ocr_engine=KoreanOCR())
+    team = parser.parse_full_team(img_moves, img_stats)
+
+    assert len(team) == 6
+    expected_natures = ["장난꾸러기", "조심", "명랑", "겁쟁이", "고집", "겁쟁이"]
+    expected_species = ["아머까오", "타부자고", "마스카나", "킬라플로르", "한카리아스", "팬텀"]
+    for idx, p in enumerate(team):
+        assert p.species_ko == expected_species[idx], f"해상도 정규화 종족 오류: {p.species_ko}"
+        assert p.nature_ko == expected_natures[idx], f"해상도 정규화 성격 오류: {p.nature_ko}"
+        assert p.total_evs == 66, f"해상도 정규화 노력치 합계 오류: {p.total_evs}"
+
+    print("✅ [테스트 4] 비례 해상도(2340x1080) 파티 OCR 정규화 검증 통과")
+
+
 if __name__ == "__main__":
     print("=" * 60)
     print("  포챔스 배틀 어시스턴트 - 한국어 PP-OCRv4 파티 OCR 단위 테스트")
@@ -169,6 +193,7 @@ if __name__ == "__main__":
 
     test_korean_fuzzy_matcher()
     test_party_screenshots_ocr()
+    test_party_ocr_scaled_resolution()
 
     print("\n" + "=" * 60)
     print("  🎉 6마리 전원 모든 정보(기술 4개/특성/도구/성격/노력치) 검증 통과!")

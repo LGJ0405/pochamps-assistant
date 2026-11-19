@@ -122,6 +122,8 @@ class _PendingTurnContext:
     enemy_move_ko: str = ""
     hit_count: int = 0
     enemy_hp_after_pct: Optional[int] = None
+    had_critical: bool = False
+    had_forced_switch: bool = False
     extra_warnings: List[str] = field(default_factory=list)
 
 
@@ -141,8 +143,21 @@ class BattleVideoTracker:
         preview_min_threshold: float = 50.0,
     ):
         self.cropper = cropper or ROICropper()
-        self.preview_matcher = preview_matcher or IconMatcher(include_mega_in_preview=False)
-        self.battle_matcher = battle_matcher or IconMatcher(include_mega_in_preview=True)
+        if preview_matcher is None and battle_matcher is None:
+            shared_matcher = IconMatcher(include_mega_in_preview=True)
+            self.battle_matcher = shared_matcher
+            self.preview_matcher = shared_matcher
+            self._preview_allowed_slugs: Optional[Set[str]] = shared_matcher.non_mega_slugs
+        elif preview_matcher is None and battle_matcher is not None:
+            self.battle_matcher = battle_matcher
+            self.preview_matcher = battle_matcher
+            self._preview_allowed_slugs = (
+                battle_matcher.non_mega_slugs if battle_matcher.include_mega_in_preview else None
+            )
+        else:
+            self.preview_matcher = preview_matcher or IconMatcher(include_mega_in_preview=False)
+            self.battle_matcher = battle_matcher or IconMatcher(include_mega_in_preview=True)
+            self._preview_allowed_slugs = None
         self.ocr = ocr or BattleOCR()
         self.enable_subtitle_ocr = enable_subtitle_ocr
         self.subtitle_ocr = subtitle_ocr or (BattleSubtitleOCR() if enable_subtitle_ocr else None)
@@ -253,8 +268,12 @@ class BattleVideoTracker:
         e_slot1_img = self.cropper.crop_rect(frame, self.cropper.enemy_team_slots[0])
         a_slot1_img = self.cropper.crop_rect(frame, self.cropper.ally_team_slots[0])
 
-        probe_e1 = self.preview_matcher.match_single(e_slot1_img, slot_num=1)
-        probe_a1 = self.preview_matcher.match_single(a_slot1_img, slot_num=1)
+        probe_e1 = self.preview_matcher.match_single(
+            e_slot1_img, slot_num=1, allowed_slugs=self._preview_allowed_slugs
+        )
+        probe_a1 = self.preview_matcher.match_single(
+            a_slot1_img, slot_num=1, allowed_slugs=self._preview_allowed_slugs
+        )
 
         if (
             probe_e1.similarity >= self.preview_min_threshold
@@ -263,11 +282,11 @@ class BattleVideoTracker:
             enemy_slots = self.cropper.crop_enemy_slots(frame)
             ally_slots = self.cropper.crop_ally_slots(frame)
             enemy_team = [probe_e1] + [
-                self.preview_matcher.match_single(img, slot_num=i)
+                self.preview_matcher.match_single(img, slot_num=i, allowed_slugs=self._preview_allowed_slugs)
                 for i, img in enumerate(enemy_slots[1:], 2)
             ]
             ally_team = [probe_a1] + [
-                self.preview_matcher.match_single(img, slot_num=i)
+                self.preview_matcher.match_single(img, slot_num=i, allowed_slugs=self._preview_allowed_slugs)
                 for i, img in enumerate(ally_slots[1:], 2)
             ]
             all_sims = [r.similarity for r in enemy_team + ally_team]
@@ -360,7 +379,14 @@ class BattleVideoTracker:
         next_enemy_hp_pct: int,
     ) -> List[str]:
         """직전 커맨드 턴 이후 교전 결과(랭크 보완, 선후공 역추론, 내구 역산)를 정산합니다."""
-        ally_same = (pending.ally_species_ko.replace("메가", "") == next_ally_ko.replace("메가", ""))
+        if self.advisor is not None and hasattr(self.advisor, "adapter"):
+            norm = self.advisor.adapter.normalize_base_species_ko
+            ally_same = (norm(pending.ally_species_ko) == norm(next_ally_ko))
+            enemy_same = (norm(pending.enemy_species_ko) == norm(next_enemy_ko))
+        else:
+            ally_same = (pending.ally_species_ko == next_ally_ko)
+            enemy_same = (pending.enemy_species_ko == next_enemy_ko)
+
         notes: List[str] = [
             w for w in pending.extra_warnings
             if ally_same or "[랭크 변화] 아군" not in w
@@ -386,6 +412,16 @@ class BattleVideoTracker:
 
         # 2. 실전 선후공 역추론 (아군이 교체 턴이 아닐 때만 순수 스피드 역추론 적용)
         if pending.first_actor == "ally" or (pending.first_actor == "enemy" and pending.ally_move_ko):
+            ally_prio = (
+                self.advisor.get_move_priority(pending.ally_move_ko)
+                if hasattr(self.advisor, "get_move_priority")
+                else 0
+            )
+            enemy_prio = (
+                self.advisor.get_move_priority(pending.enemy_move_ko)
+                if hasattr(self.advisor, "get_move_priority")
+                else 0
+            )
             order_note = tracker.record_turn_order(
                 ally_species_ko=pending.ally_species_ko,
                 enemy_species_ko=pending.enemy_species_ko,
@@ -396,15 +432,22 @@ class BattleVideoTracker:
                 enemy_spe_rank_at_action=pending.enemy_spe_rank,
                 enemy_max_base_spe=pending.enemy_max_base_spe,
                 turn_index=pending.turn_index,
+                ally_move_priority=ally_prio,
+                enemy_move_priority=enemy_prio,
             )
             if order_note:
                 notes.append(order_note)
 
         # 3. 상대 내구 범위 역추론 (아군 공격 후 동일 상대 잔여 HP 감소량 기반)
-        clean_prev_e = pending.enemy_species_ko.replace("메가", "")
-        clean_next_e = next_enemy_ko.replace("메가", "")
+        if pending.had_critical:
+            notes.append("💥 [급소 발생] 급소 1.5배 보정으로 해당 턴 내구 역산 제외")
+            return notes
+
+        if pending.had_forced_switch and not enemy_same:
+            return notes
+
         end_hp_pct: Optional[int] = None
-        if clean_prev_e == clean_next_e:
+        if enemy_same:
             end_hp_pct = next_enemy_hp_pct
         elif pending.enemy_hp_after_pct is not None:
             end_hp_pct = pending.enemy_hp_after_pct
@@ -530,6 +573,34 @@ class BattleVideoTracker:
                             pending_turn.extra_warnings.append(msg)
                     elif sub_evt.event_type == "hit_count" and sub_evt.hit_count > 0:
                         pending_turn.hit_count = sub_evt.hit_count
+                    elif sub_evt.event_type == "critical":
+                        pending_turn.had_critical = True
+                    elif sub_evt.event_type == "stealth_rock":
+                        target_is_ally = sub_evt.is_ally
+                        if target_is_ally is None:
+                            if pending_turn.enemy_move_ko == "스텔스록":
+                                target_is_ally = True
+                            elif pending_turn.ally_move_ko == "스텔스록":
+                                target_is_ally = False
+                        if self.advisor and hasattr(self.advisor, "tracker"):
+                            if target_is_ally is True and not self.advisor.tracker.field.ally_stealth_rock:
+                                self.advisor.tracker.field.ally_stealth_rock = True
+                                sr_warn = "🪨 [필드] 아군 진영 스텔스록 설치 감지"
+                                if sr_warn not in pending_turn.extra_warnings:
+                                    pending_turn.extra_warnings.append(sr_warn)
+                            elif target_is_ally is False and not self.advisor.tracker.field.is_stealth_rock:
+                                self.advisor.tracker.field.is_stealth_rock = True
+                                sr_warn = "🪨 [필드] 상대 진영 스텔스록 설치 감지"
+                                if sr_warn not in pending_turn.extra_warnings:
+                                    pending_turn.extra_warnings.append(sr_warn)
+                    elif sub_evt.event_type == "stealth_rock_damage":
+                        if self.advisor and hasattr(self.advisor, "tracker"):
+                            if sub_evt.is_ally is True and not self.advisor.tracker.field.ally_stealth_rock:
+                                self.advisor.tracker.field.ally_stealth_rock = True
+                            elif sub_evt.is_ally is False and not self.advisor.tracker.field.is_stealth_rock:
+                                self.advisor.tracker.field.is_stealth_rock = True
+                    elif sub_evt.event_type == "forced_switch":
+                        pending_turn.had_forced_switch = True
 
             if state.phase in (GamePhase.BATTLE_COMMAND, GamePhase.BATTLE_ACTIVE):
                 assert state.active_enemy is not None and state.active_ally is not None

@@ -183,6 +183,19 @@ class ROICropper:
                     2,
                 )
 
+            sub_rect = self.config.get("battle_subtitle", self._DEFAULT_SUBTITLE_RECT)
+            sx, sy, sw, sh = sub_rect["x"], sub_rect["y"], sub_rect["w"], sub_rect["h"]
+            cv2.rectangle(canvas, (sx, sy), (sx + sw, sy + sh), (255, 0, 255), 3)
+            cv2.putText(
+                canvas,
+                "battle_subtitle",
+                (sx, max(25, sy - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.75,
+                (255, 0, 255),
+                2,
+            )
+
         return canvas
 
     def save_debug_crops(

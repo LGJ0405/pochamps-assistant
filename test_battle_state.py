@@ -10,7 +10,9 @@ test_battle_state.py
 
 from __future__ import annotations
 
+import json
 import sys
+import tempfile
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent
@@ -18,6 +20,8 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from src.battle_advisor import BattleAdvisor
+from src.vision.battle_ocr import BattleSubtitleOCR
+from src.vision.video_tracker import BattleVideoTracker, _PendingTurnContext
 
 
 def test_speed_boost_and_speed_reversal():
@@ -236,6 +240,281 @@ def test_multi_speed_tier_and_bulk_inference():
         advisor.close()
 
 
+def test_mega_normalization_and_auto_metadata():
+    """메가니움 오탐 방지, 메가리자몽Y 폼체인지 랭크 보존 및 스톤·특성·날씨 자동 확정 검증"""
+    print("\n============================================================")
+    print(" [검증 4] 메가종족 정규화 / 메가리자몽Y 도구·특성·날씨 자동 확정")
+    print("============================================================")
+
+    advisor = BattleAdvisor()
+    advisor.reset_session()
+
+    try:
+        # 1. 메가니움: 이름에 '메가'가 포함되지만 메가진화 폼이 아님
+        assert not advisor.adapter.is_mega_species("메가니움")
+        assert advisor.adapter.normalize_base_species_ko("메가니움") == "메가니움"
+        meganium_mem = advisor.tracker.get_or_create_memory("메가니움", is_ally=False)
+        assert meganium_mem.species_ko == "메가니움"
+
+        # 2. 리자몽(Turn 1, 랭크 +1) -> 메가리자몽Y(Turn 2) 진화 시 랭크 보존 및 가뭄/Sun 확정
+        advisor.evaluate_turn(
+            ally_species_ko="마스카나",
+            enemy_species_ko="리자몽",
+            ally_cur_hp=151,
+            ally_max_hp=151,
+            enemy_hp_percent=100,
+            turn_index=1,
+            timestamp_sec=10.0,
+        )
+        advisor.set_pokemon_boosts("리자몽", is_ally=False, spa=1)
+
+        brief_mega = advisor.evaluate_turn(
+            ally_species_ko="마스카나",
+            enemy_species_ko="메가리자몽Y",
+            ally_cur_hp=151,
+            ally_max_hp=151,
+            enemy_hp_percent=100,
+            turn_index=2,
+            timestamp_sec=25.0,
+            is_enemy_mega=True,
+        )
+        print("📌 메가리자몽Y 브리핑:")
+        print(brief_mega.format_console_text())
+
+        zard_mem = advisor.tracker.get_or_create_memory("리자몽", is_ally=False)
+        assert zard_mem.species_ko == "리자몽"
+        assert zard_mem.boosts.spa == 1, f"메가진화 후 랭크가 유지되어야 함: {zard_mem.boosts}"
+        assert zard_mem.item_ko == "리자몽나이트Y"
+        assert zard_mem.item_status == "확정 🔥"
+        assert zard_mem.ability_ko == "가뭄"
+        assert zard_mem.ability_status == "확정 🔥"
+        assert advisor.tracker.field.weather == "Sun"
+        assert "리자몽나이트Y" in brief_mega.enemy_item
+        assert "가뭄" in brief_mega.enemy_ability
+
+        print("\n✅ 메가종족 정규화 및 메가리자몽Y 자동 메타데이터·날씨 확정 검증 통과!")
+
+    finally:
+        advisor.close()
+
+
+def test_field_trick_room_overrides_and_defense_calc():
+    """트릭룸 선후공 반전, 급소 내구 역산 제외, active_team, 상대 기술 피격 계산, 오버라이드/스냅샷 검증"""
+    print("\n============================================================")
+    print(" [검증 5] 트릭룸 / 급소 제외 / 멀티팀 / 피격계산 / GUI 오버라이드")
+    print("============================================================")
+
+    # 1. 멀티 팀(active_team) 테스트용 임시 JSON 생성
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_team_path = Path(tmpdir) / "my_team.json"
+        teams_data = {
+            "team1": [
+                {
+                    "name": "한카리아스",
+                    "item": "기합의띠",
+                    "ability": "까칠한피부",
+                    "nature": "고집",
+                    "evs": {"hp": 2, "atk": 32, "def": 0, "spa": 0, "spd": 0, "spe": 32},
+                    "moves": ["지진", "스케일샷", "암석봉인", "스텔스록"],
+                }
+            ],
+            "team2": [
+                {
+                    "name": "한카리아스",
+                    "item": "구애스카프",
+                    "ability": "까칠한피부",
+                    "nature": "명랑",
+                    "evs": {"hp": 2, "atk": 32, "def": 0, "spa": 0, "spd": 0, "spe": 32},
+                    "moves": ["역린", "지진", "스톤에지", "아이언헤드"],
+                }
+            ],
+        }
+        tmp_team_path.write_text(json.dumps(teams_data, ensure_ascii=False), encoding="utf-8")
+
+        adv_team = BattleAdvisor(my_team_path=tmp_team_path, active_team="team2")
+        try:
+            assert adv_team.list_teams() == ["team1", "team2"]
+            s2 = adv_team.find_ally_sample("한카리아스")
+            assert s2 is not None and s2["item"] == "구애스카프"
+            adv_team.set_active_team("team1")
+            s1 = adv_team.find_ally_sample("한카리아스")
+            assert s1 is not None and s1["item"] == "기합의띠"
+        finally:
+            adv_team.close()
+
+    # 2. 트릭룸 + 상태이상 + 상대 기술 피격 계산 + 수동 오버라이드 + 메가 시뮬레이션 + 급소 제외
+    advisor = BattleAdvisor()
+    advisor.reset_session()
+
+    try:
+        # 트릭룸 ON: 아군 아머까오(스피드 87) vs 상대 한카리아스 -> 트릭룸이므로 아군 선공 판정
+        advisor.set_field(is_trick_room=True)
+        advisor.set_enemy_override(
+            "한카리아스",
+            item_ko="구애머리띠",
+            ability_ko="까칠한피부",
+            bulk_preset="H32 B32",
+            add_move_ko="스톤에지",
+        )
+        brief_tr = advisor.evaluate_turn(
+            ally_species_ko="아머까오",
+            enemy_species_ko="한카리아스",
+            ally_cur_hp=205,
+            ally_max_hp=205,
+            enemy_hp_percent=100,
+            turn_index=1,
+            timestamp_sec=12.0,
+        )
+        print("📌 트릭룸 + 피격계산 브리핑:")
+        print(brief_tr.format_console_text())
+
+        assert brief_tr.speed_relation == "ally_faster"
+        assert "트릭룸" in brief_tr.speed_desc
+        assert any(m.move_ko == "스톤에지" for m in brief_tr.defense_moves), "상대 확인 기술 피격 계산 누락"
+
+        # 아군 메가진화 시뮬레이션 (팬텀 -> 메가팬텀 시뮬레이션 시 상태 비오염 확인)
+        brief_sim = advisor.evaluate_turn(
+            ally_species_ko="팬텀",
+            enemy_species_ko="한카리아스",
+            ally_cur_hp=147,
+            ally_max_hp=147,
+            enemy_hp_percent=100,
+            turn_index=2,
+            timestamp_sec=20.0,
+            is_ally_mega=False,
+            simulate_ally_mega=True,
+        )
+        assert brief_sim.ally_species_en == "Gengar-Mega"
+        assert brief_sim.ally_ability == "그림자밟기"
+        gengar_mem = advisor.tracker.get_or_create_memory("팬텀", is_ally=True)
+        assert gengar_mem.current_form_ko == "팬텀"
+
+        # 상태이상(마비) 반영 시 스피드 감소 확인
+        advisor.clear_field()
+        advisor.set_pokemon_status("팬텀", is_ally=True, status="par")
+        brief_par = advisor.evaluate_turn(
+            ally_species_ko="팬텀",
+            enemy_species_ko="한카리아스",
+            ally_cur_hp=147,
+            ally_max_hp=147,
+            enemy_hp_percent=100,
+            turn_index=3,
+            timestamp_sec=30.0,
+        )
+        assert brief_par.ally_speed < 176, f"마비 시 스피드가 감소해야 함: {brief_par.ally_speed}"
+
+        # 급소 발생 시 내구 역산 제외 검증
+        tracker = BattleVideoTracker(
+            cropper=None,
+            enable_subtitle_ocr=False,
+        )
+        tracker.advisor = advisor
+        advisor.set_enemy_override("밀로틱", bulk_preset="")  # 초기화
+        pending_crit = _PendingTurnContext(
+            turn_index=3,
+            ally_species_ko="팬텀",
+            enemy_species_ko="밀로틱",
+            ally_slug="gengar",
+            enemy_slug="milotic",
+            ally_eff_spe=brief_par.ally_speed,
+            enemy_spe_rank=0,
+            enemy_max_base_spe=146,
+            enemy_hp_start_pct=100,
+            ally_move_ko="섀도볼",
+            had_critical=True,
+        )
+        crit_notes = tracker._finalize_pending_turn(
+            pending=pending_crit,
+            next_ally_ko="팬텀",
+            next_enemy_ko="밀로틱",
+            next_enemy_hp_pct=45,
+        )
+        milotic_mem = advisor.tracker.get_or_create_memory("밀로틱", is_ally=False)
+        assert any("급소 발생" in n for n in crit_notes)
+        assert milotic_mem.inferred_bulk_label == "", "급소 턴에는 내구 역산이 적용되면 안 됨"
+
+        # JSON 직렬화 스냅샷 검증
+        snap = advisor.get_battle_snapshot()
+        snap_json = json.dumps(snap, ensure_ascii=False)
+        assert "current_turn" in snap and "enemy_memories" in snap and len(snap_json) > 10
+
+        print("\n✅ 트릭룸 / 급소 제외 / 멀티팀 / 피격계산 / GUI 오버라이드 검증 통과!")
+
+    finally:
+        advisor.close()
+
+
+def test_stealth_rock_subtitle_and_active_ko_calc():
+    """스텔스록 설치/입장 피격 자막 구분 및 현재 필드 포켓몬 계산 시 입장 장판 제외 검증"""
+    print("\n============================================================")
+    print(" [검증 6] 스텔스록 자막 구분 & 현재 턴 KO 계산 입장 장판 제외")
+    print("============================================================")
+
+    sub_ocr = BattleSubtitleOCR()
+    ev_ally_sr = sub_ocr.parse_subtitle_lines(
+        ["'우리'편'주변에'", "뾰족한바위가떠다니기시작했다!"],
+        ally_species_ko="한카리아스",
+        enemy_species_ko="한카리아스",
+    )
+    assert len(ev_ally_sr) == 1
+    assert ev_ally_sr[0].event_type == "stealth_rock"
+    assert ev_ally_sr[0].is_ally is True
+
+    ev_enemy_sr = sub_ocr.parse_subtitle_lines(
+        ["상대편 주변에", "뾰족한바위가떠다니기시작했다!"],
+        ally_species_ko="한카리아스",
+        enemy_species_ko="한카리아스",
+    )
+    assert len(ev_enemy_sr) == 1
+    assert ev_enemy_sr[0].event_type == "stealth_rock"
+    assert ev_enemy_sr[0].is_ally is False
+
+    ev_sr_dmg = sub_ocr.parse_subtitle_lines(
+        ["'마스카나에게'", "뾰족한바위가박혔다!"],
+        ally_species_ko="마스카나",
+        enemy_species_ko="리자몽",
+    )
+    assert len(ev_sr_dmg) == 1
+    assert ev_sr_dmg[0].event_type == "stealth_rock_damage"
+    assert ev_sr_dmg[0].is_ally is True
+
+    advisor = BattleAdvisor()
+    advisor.reset_session()
+    try:
+        advisor.set_field(is_stealth_rock=True, ally_stealth_rock=True)
+        brief = advisor.evaluate_turn(
+            ally_species_ko="마스카나",
+            enemy_species_ko="리자몽",
+            ally_cur_hp=151,
+            ally_max_hp=151,
+            enemy_hp_percent=100,
+            turn_index=1,
+            timestamp_sec=10.0,
+        )
+        print("📌 스텔스록 설정 상태에서 현재 턴 마스카나 vs 리자몽(HP 100%) 브리핑:")
+        print(brief.format_console_text())
+
+        # 필드 스냅샷에는 장판 상태가 그대로 보존되어야 함
+        assert advisor.tracker.field.is_stealth_rock is True
+        assert advisor.tracker.field.ally_stealth_rock is True
+        snap = advisor.get_battle_snapshot()
+        assert snap["field"]["is_stealth_rock"] is True
+        assert snap["field"]["ally_stealth_rock"] is True
+
+        # 이미 나와 있는 HP 100% 리자몽에 대해 스텔스록 50%가 합산되지 않아야 함
+        moves_by_ko = {m.move_ko: m for m in brief.offense_moves}
+        foul_play = moves_by_ko["속임수"]
+        triple_axel = moves_by_ko["트리플악셀"]
+        assert foul_play.is_ko is False, f"속임수가 스텔스록 합산으로 확정1타 오판됨: {foul_play}"
+        assert "확정 2타" in foul_play.ko_desc, f"속임수 판정 오류: {foul_play.ko_desc}"
+        assert triple_axel.is_ko is False, f"트리플악셀 판정 오류: {triple_axel}"
+        assert "난수 1타" in triple_axel.ko_desc, f"트리플악셀 판정 오류: {triple_axel.ko_desc}"
+
+        print("\n✅ 스텔스록 자막 구분 및 현재 턴 KO 계산 입장 장판 제외 검증 통과!")
+    finally:
+        advisor.close()
+
+
 if __name__ == "__main__":
     print("=" * 60)
     print("  포챔스 배틀 어시스턴트 - 배틀 상태 엔진(BattleStateTracker) 단위 테스트")
@@ -244,6 +523,9 @@ if __name__ == "__main__":
     test_speed_boost_and_speed_reversal()
     test_mega_and_focus_sash_deduction()
     test_multi_speed_tier_and_bulk_inference()
+    test_mega_normalization_and_auto_metadata()
+    test_field_trick_room_overrides_and_defense_calc()
+    test_stealth_rock_subtitle_and_active_ko_calc()
 
     print("\n" + "=" * 60)
     print("  🎉 모든 배틀 상태 추적 및 동적 추론 테스트 통과!")

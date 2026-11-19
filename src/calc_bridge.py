@@ -29,6 +29,8 @@ class CalcBridge:
     def __init__(self, node_path: str = "node"):
         self._node_path = node_path
         self._process: Optional[subprocess.Popen] = None
+        self._species_info_cache: dict[tuple[str, int], dict] = {}
+        self._mega_by_stone_cache: dict[tuple[str, str, int], dict] = {}
 
     # ── 라이프사이클 ──
 
@@ -145,6 +147,44 @@ class CalcBridge:
             raise RuntimeError(
                 f"워커 응답 JSON 파싱 실패: {err}\n수신된 라인: [{response_line!r}]\n워커 stderr: [{stderr_out}]"
             ) from err
+
+    def get_species_info(self, species_en: str, gen: int = 0) -> Optional[dict]:
+        """종족 영문명으로부터 공식 특성, 메가스톤, 타입 정보를 조회합니다 (인스턴스 캐시 적용)."""
+        if not species_en:
+            return None
+        cache_key = (species_en, gen)
+        if cache_key in self._species_info_cache:
+            return self._species_info_cache[cache_key]
+        res = self.calculate_dict({"action": "species_info", "species": species_en, "gen": gen})
+        if res.get("ok") and isinstance(res.get("result"), dict):
+            info = res["result"]
+            self._species_info_cache[cache_key] = info
+            return info
+        return None
+
+    def get_mega_by_stone(
+        self,
+        item_en: str,
+        base_species_en: str = "",
+        gen: int = 0,
+    ) -> Optional[dict]:
+        """메가스톤 영문명과 기본 종족으로부터 메가진화 폼 영문명 및 공식 메가 특성을 조회합니다."""
+        if not item_en:
+            return None
+        cache_key = (item_en, base_species_en, gen)
+        if cache_key in self._mega_by_stone_cache:
+            return self._mega_by_stone_cache[cache_key]
+        res = self.calculate_dict({
+            "action": "mega_by_stone",
+            "item": item_en,
+            "species": base_species_en,
+            "gen": gen,
+        })
+        if res.get("ok") and isinstance(res.get("result"), dict):
+            info = res["result"]
+            self._mega_by_stone_cache[cache_key] = info
+            return info
+        return None
 
     # ── 컨텍스트 매니저 ──
 

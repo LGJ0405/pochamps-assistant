@@ -136,6 +136,11 @@ class IconMatcher:
     def indexed_count(self) -> int:
         return len(self._slugs)
 
+    @property
+    def non_mega_slugs(self) -> Set[str]:
+        """메가진화 폼을 제외한 기본·리전폼 슬러그 집합을 반환합니다."""
+        return {s for s in self._slugs if not self._is_mega_slug(s)}
+
     def expand_candidate_slugs(self, base_slugs: Iterable[str]) -> Set[str]:
         """
         선출 화면에서 식별된 기본 슬러그 목록(예: ['gyarados', 'blaziken', 'aegislash-shield'])으로부터

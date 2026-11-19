@@ -16,11 +16,23 @@
 
 "use strict";
 
-const { Generations, Pokemon, Move, Field, calculate } = require("@smogon/calc");
+const { Generations, Pokemon, Move, Field, calculate, MEGA_STONES } = require("@smogon/calc");
 const readline = require("readline");
 
 // 0세대: 포켓몬 챔피언스 (Champions) 모드 기본 (실수치 66 분배 체계)
 const DEFAULT_GEN = 0;
+
+// 메가진화 폼 -> 메가스톤 역참조 맵 구축
+const MEGA_FORM_TO_STONE = {};
+if (MEGA_STONES) {
+  for (const [stone, formMap] of Object.entries(MEGA_STONES)) {
+    for (const form of Object.values(formMap || {})) {
+      if (!MEGA_FORM_TO_STONE[form]) {
+        MEGA_FORM_TO_STONE[form] = stone;
+      }
+    }
+  }
+}
 
 /**
  * JSON 요청으로부터 Pokemon 객체 생성
@@ -50,7 +62,7 @@ function runCalc(request) {
 
   const attacker = buildPokemon(gen, request.attacker);
   const defender = buildPokemon(gen, request.defender);
-  const move = new Move(gen, request.move);
+  const move = new Move(gen, request.move, request.moveOptions || undefined);
   const field = request.field ? new Field(request.field) : new Field();
 
   const result = calculate(gen, attacker, defender, move, field);
@@ -99,18 +111,79 @@ function runCalc(request) {
         category: move.category,
         bp: move.bp,
         type: move.type,
+        priority: move.priority || 0,
       },
       // 추가 메타정보 (stats: 랭크·도구·특성·필드 반영 최종 스탯 / rawStats: 0랭크 기본 스탯)
       attacker: {
         species: result.attacker.name,
+        ability: result.attacker.ability || "",
         stats: result.attacker.stats,
         rawStats: result.attacker.rawStats,
       },
       defender: {
         species: result.defender.name,
+        ability: result.defender.ability || "",
         stats: result.defender.stats,
         rawStats: result.defender.rawStats,
       },
+    },
+  };
+}
+
+/**
+ * 종족 공식 메타데이터(특성, 메가스톤, 타입) 조회
+ */
+function runSpeciesInfo(request) {
+  const genNum = request.gen !== undefined ? request.gen : DEFAULT_GEN;
+  const gen = Generations.get(genNum);
+  const p = new Pokemon(gen, request.species, { level: 50 });
+  return {
+    ok: true,
+    result: {
+      species: p.name,
+      ability: p.ability || "",
+      megaStone: MEGA_FORM_TO_STONE[p.name] || "",
+      types: p.types || [],
+    },
+  };
+}
+
+/**
+ * 메가스톤(item)과 기본 종족(species)으로부터 메가진화 폼 및 특성 조회
+ */
+function runMegaByStone(request) {
+  const genNum = request.gen !== undefined ? request.gen : DEFAULT_GEN;
+  const gen = Generations.get(genNum);
+  const item = request.item || "";
+  const formMap = (MEGA_STONES && MEGA_STONES[item]) || null;
+  if (!formMap) {
+    return { ok: false, error: `Unknown mega stone: ${item}` };
+  }
+  let form = null;
+  if (request.species && formMap[request.species]) {
+    form = formMap[request.species];
+  } else {
+    const reqLower = (request.species || "").toLowerCase();
+    for (const [baseName, megaForm] of Object.entries(formMap)) {
+      if (reqLower && baseName.toLowerCase() === reqLower) {
+        form = megaForm;
+        break;
+      }
+    }
+    if (!form) {
+      const vals = Object.values(formMap);
+      form = vals.length > 0 ? vals[0] : null;
+    }
+  }
+  if (!form) {
+    return { ok: false, error: `No mega form mapped for stone: ${item}` };
+  }
+  const p = new Pokemon(gen, form, { level: 50 });
+  return {
+    ok: true,
+    result: {
+      form: form,
+      ability: p.ability || "",
     },
   };
 }
@@ -124,7 +197,13 @@ rl.on("line", (line) => {
   let response;
   try {
     const request = JSON.parse(trimmed);
-    response = runCalc(request);
+    if (request.action === "species_info") {
+      response = runSpeciesInfo(request);
+    } else if (request.action === "mega_by_stone") {
+      response = runMegaByStone(request);
+    } else {
+      response = runCalc(request);
+    }
   } catch (err) {
     response = { ok: false, error: err.message || String(err) };
   }

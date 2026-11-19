@@ -6,6 +6,7 @@ adapter.py
 """
 
 import json
+import re
 from pathlib import Path
 from typing import Any, Optional
 
@@ -13,6 +14,11 @@ from .schemas import PokemonInput, StatSpread, CalcRequest, FieldInput
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _KO_TO_EN_PATH = _PROJECT_ROOT / "data" / "ko_to_en.json"
+_MEGA_SUFFIX_RE = re.compile(r"-Mega(?:-[XYZ])?$", re.IGNORECASE)
+_BASE_SPECIES_ALIASES = {
+    "Floette": "Floette-Eternal",
+    "Meowstic-M": "Meowstic",
+}
 
 
 class DataAdapter:
@@ -40,6 +46,24 @@ class DataAdapter:
             if slug not in self._en_to_ko:
                 self._en_to_ko[slug] = ko_name
 
+        # 특성/도구/기술/성격 영문 -> 한글 역참조 사전 구축
+        self._en_to_ability_ko = self._build_reverse_map(self._abilities)
+        self._en_to_item_ko = self._build_reverse_map(self._items)
+        self._en_to_move_ko = self._build_reverse_map(self._moves)
+        self._en_to_nature_ko = self._build_reverse_map(self._natures)
+
+    @staticmethod
+    def _build_reverse_map(ko_to_en_map: dict[str, str]) -> dict[str, str]:
+        """영문명(정식 및 소문자) -> 한글명 역참조 사전을 생성합니다."""
+        rev: dict[str, str] = {}
+        for ko_name, en_name in ko_to_en_map.items():
+            if en_name not in rev:
+                rev[en_name] = ko_name
+            lower_en = en_name.strip().lower()
+            if lower_en not in rev:
+                rev[lower_en] = ko_name
+        return rev
+
     def to_species_en(self, name_ko: str) -> str:
         """포켓몬 한글명 또는 영문 슬러그 -> 계산기용 정식 영문 종족명"""
         if name_ko in self._species:
@@ -54,21 +78,67 @@ class DataAdapter:
         slug = name_en_or_slug.strip().lower()
         return self._en_to_ko.get(slug, name_en_or_slug)
 
+    def is_mega_species(self, name_ko_or_en: str) -> bool:
+        """종족명(한글/영문)이 메가진화 폼인지 판별합니다 ('메가니움' 오탐 방지)."""
+        if not name_ko_or_en:
+            return False
+        en = self.to_species_en(name_ko_or_en)
+        return "-mega" in en.lower()
+
+    def normalize_base_species_en(self, name_ko_or_en: str) -> str:
+        """메가진화 접미사(-Mega, -Mega-X/Y/Z)를 안전하게 제거한 기본 영문 종족명을 반환합니다."""
+        if not name_ko_or_en:
+            return name_ko_or_en
+        en = self.to_species_en(name_ko_or_en)
+        base = _MEGA_SUFFIX_RE.sub("", en)
+        return _BASE_SPECIES_ALIASES.get(base, base)
+
+    def normalize_base_species_ko(self, name_ko_or_en: str) -> str:
+        """메가진화 접미사만 제거한 기본 한글 종족명을 반환합니다 ('메가니움'은 유지)."""
+        if not name_ko_or_en:
+            return name_ko_or_en
+        base_en = self.normalize_base_species_en(name_ko_or_en)
+        return self.to_species_ko(base_en)
+
     def to_move_en(self, move_ko: str) -> str:
         """기술 한글명 -> 영문 기술명"""
         return self._moves.get(move_ko, move_ko)
+
+    def to_move_ko(self, move_en: str) -> str:
+        """영문 기술명 -> 한글 기술명 역참조"""
+        if move_en in self._en_to_move_ko:
+            return self._en_to_move_ko[move_en]
+        return self._en_to_move_ko.get(move_en.strip().lower(), move_en)
 
     def to_ability_en(self, ability_ko: str) -> str:
         """특성 한글명 -> 영문 특성명"""
         return self._abilities.get(ability_ko, ability_ko)
 
+    def to_ability_ko(self, ability_en: str) -> str:
+        """영문 특성명 -> 한글 특성명 역참조"""
+        if ability_en in self._en_to_ability_ko:
+            return self._en_to_ability_ko[ability_en]
+        return self._en_to_ability_ko.get(ability_en.strip().lower(), ability_en)
+
     def to_item_en(self, item_ko: str) -> str:
         """도구 한글명 -> 영문 도구명"""
         return self._items.get(item_ko, item_ko)
 
+    def to_item_ko(self, item_en: str) -> str:
+        """영문 도구명 -> 한글 도구명 역참조"""
+        if item_en in self._en_to_item_ko:
+            return self._en_to_item_ko[item_en]
+        return self._en_to_item_ko.get(item_en.strip().lower(), item_en)
+
     def to_nature_en(self, nature_ko: str) -> str:
         """성격 한글명 -> 영문 성격명"""
         return self._natures.get(nature_ko, nature_ko)
+
+    def to_nature_ko(self, nature_en: str) -> str:
+        """영문 성격명 -> 한글 성격명 역참조"""
+        if nature_en in self._en_to_nature_ko:
+            return self._en_to_nature_ko[nature_en]
+        return self._en_to_nature_ko.get(nature_en.strip().lower(), nature_en)
 
     def sample_to_pokemon_input(self, sample: dict[str, Any], use_mega: bool = True) -> PokemonInput:
         """

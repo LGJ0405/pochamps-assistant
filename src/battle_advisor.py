@@ -4,23 +4,24 @@ battle_advisor.py
 배틀 커맨드 페이즈(BATTLE_COMMAND) 의사결정 지원 및 실시간 데미지/선후공 브리퍼
 
 주요 역할:
-1. my_team.json과 meta_samples.json을 로드하여 현재 필드 대진 포켓몬의 스펙을 구성합니다.
+1. my_team.json과 실시간 비전/자막 추적을 통해 현재 필드 대진 포켓몬의 스펙을 구성합니다.
 2. 아군 포켓몬의 4개 기술에 대해 상대 포켓몬의 현재 남은 HP 기준 데미지 범위 및 KO 확정/난수타를 계산합니다.
-3. 상대 메타 샘플의 공격 기술에 대해 아군 포켓몬의 현재 남은 HP 기준 피격 데미지 및 생존 여부를 계산합니다.
-4. 양측의 스피드 실수치를 비교하여 선공/후공/동속 판정을 산출합니다.
-5. 터미널 및 GUI 대시보드에서 활용 가능한 구조화된 브리핑 리포트를 생성합니다.
+3. 자막으로 확인된 상대 기술에 대해 아군 포켓몬의 현재 남은 HP 기준 피격 데미지 및 생존 여부를 계산합니다.
+4. 양측의 스피드 실수치를 비교(다중 티어, 트릭룸/순풍/필드·상태이상·역추론 반영)하여 선공/후공/동속 판정을 산출합니다.
+5. 터미널 및 GUI 대시보드에서 활용 가능한 구조화된 브리핑 리포트 및 수동 오버라이드 API를 제공합니다.
 """
 
 from __future__ import annotations
 
+import copy
 import json
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from .adapter import DataAdapter
 from .calc_bridge import CalcBridge
-from .schemas import Boosts, CalcRequest, PokemonInput, StatSpread
+from .schemas import Boosts, CalcRequest, FieldInput, PokemonInput, StatSpread
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = PROJECT_ROOT / "data"
@@ -66,6 +67,32 @@ _STAT_KEY_KO = {
     "spa": "특공",
     "spd": "특방",
     "spe": "스피드",
+}
+
+# 자동 날씨 발동 특성 매핑 (메가진화 등 필드 확정 시 활용)
+_AUTO_WEATHER_ABILITY_MAP: Dict[str, Tuple[str, str]] = {
+    "Drought": ("Sun", "쾌청 ☀️"),
+    "Drizzle": ("Rain", "비 🌧️"),
+    "Sand Stream": ("Sand", "모래바람 🏜️"),
+    "Snow Warning": ("Snow", "싸라기눈 ❄️"),
+}
+
+# 내구 역산 및 수동 오버라이드용 프리셋 테이블
+_PHYSICAL_BULK_PRESETS: List[Tuple[str, str, StatSpread]] = [
+    ("H2 B0 (딜러형)", "명랑", StatSpread(hp=2, atk=32, spe=32)),
+    ("H32 B0 (H투자)", "고집", StatSpread(hp=32, atk=32, spe=2)),
+    ("H32 B32 (무보정HB)", "고집", StatSpread(hp=32, atk=2, def_=32)),
+    ("H32 B32+ (보정HB)", "장난꾸러기", StatSpread(hp=32, atk=2, def_=32)),
+]
+_SPECIAL_BULK_PRESETS: List[Tuple[str, str, StatSpread]] = [
+    ("H2 D0 (딜러형)", "겁쟁이", StatSpread(hp=2, spa=32, spe=32)),
+    ("H32 D0 (H투자)", "조심", StatSpread(hp=32, spa=32, spe=2)),
+    ("H32 D32 (무보정HD)", "조심", StatSpread(hp=32, atk=0, spd=32, spa=2)),
+    ("H32 D32+ (보정HD)", "차분", StatSpread(hp=32, atk=0, spd=32, spa=2)),
+]
+_BULK_OVERRIDE_PRESETS: Dict[str, Tuple[str, str, StatSpread]] = {
+    label.split(" ")[0] + " " + label.split(" ")[1]: (label, nat_ko, evs)
+    for label, nat_ko, evs in (_PHYSICAL_BULK_PRESETS + _SPECIAL_BULK_PRESETS)
 }
 
 
@@ -171,6 +198,15 @@ class TurnDecisionBrief:
                     f"{m.damage_range[0]:3d}~{m.damage_range[1]:3d} ({m.percent_range_str}){ko_tag}"
                 )
 
+        if self.defense_moves:
+            lines.append(f"   🛡️ [확인된 상대 기술 피격 예상 ({self.enemy_species_ko} ➔ {self.ally_species_ko})]")
+            for m in self.defense_moves:
+                ko_tag = f" ➔ {m.ko_desc}" if m.ko_desc else ""
+                lines.append(
+                    f"      - {m.move_ko:12s} ({m.move_en:16s}): "
+                    f"{m.damage_range[0]:3d}~{m.damage_range[1]:3d} ({m.percent_range_str}){ko_tag}"
+                )
+
         if self.ally_status_moves:
             status_str = ", ".join(self.ally_status_moves)
             lines.append(f"   🛠️ [내 보유 변화기]: {status_str}")
@@ -193,6 +229,8 @@ class PokemonBattleMemory:
     species_ko: str
     species_en: str
     is_ally: bool
+    current_form_ko: str = ""
+    current_form_en: str = ""
     # 도구 상태
     item_ko: str = ""
     item_en: str = ""
@@ -201,9 +239,10 @@ class PokemonBattleMemory:
     ability_ko: str = ""
     ability_en: str = ""
     ability_status: str = "추정"  # "확정 🔥", "추정", "발동 ⚡"
-    # 필드 상태 및 랭크업
+    # 필드 상태, 상태이상 및 랭크업
     turns_on_field: int = 0
     boosts: Boosts = field(default_factory=Boosts)
+    status: Optional[str] = None
     last_hp: Optional[int] = None
     last_hp_percent: Optional[int] = None
     is_fainted: bool = False
@@ -233,6 +272,8 @@ class BattleStateTracker:
         self.current_enemy_species: Optional[str] = None
         self.ally_memories: Dict[str, PokemonBattleMemory] = {}
         self.enemy_memories: Dict[str, PokemonBattleMemory] = {}
+        self.field: FieldInput = FieldInput()
+        self.manual_weather_override: bool = False
         # 턴별 중복 랭크 적용 방지용: (turn_index, is_ally, stat_key)
         self._applied_stat_changes: Set[Tuple[int, bool, str]] = set()
 
@@ -243,23 +284,29 @@ class BattleStateTracker:
         self.current_enemy_species = None
         self.ally_memories.clear()
         self.enemy_memories.clear()
+        self.field = FieldInput()
+        self.manual_weather_override = False
         self._applied_stat_changes.clear()
 
     def get_or_create_memory(self, species_ko: str, is_ally: bool) -> PokemonBattleMemory:
         mems = self.ally_memories if is_ally else self.enemy_memories
-        clean_name = species_ko.replace("메가", "")
+        clean_name = self.adapter.normalize_base_species_ko(species_ko)
         if clean_name not in mems:
             s_en = self.adapter.to_species_en(clean_name)
             mems[clean_name] = PokemonBattleMemory(
                 species_ko=clean_name,
                 species_en=s_en,
                 is_ally=is_ally,
+                current_form_ko=species_ko,
+                current_form_en=self.adapter.to_species_en(species_ko),
             )
         return mems[clean_name]
 
     @staticmethod
-    def get_move_priority(move_ko: str) -> int:
-        """기술명의 대략적 우선도 분류 (+1, 0, -1)"""
+    def get_move_priority(move_ko: str, calc_priority: int = 0) -> int:
+        """기술명의 우선도 분류 (@smogon/calc 우선도 우선, 0일 때 후공/선공 폴백)"""
+        if calc_priority != 0:
+            return calc_priority
         if move_ko in _HIGH_PRIORITY_MOVES:
             return 1
         if move_ko in _LOW_PRIORITY_MOVES:
@@ -344,6 +391,8 @@ class BattleStateTracker:
         enemy_spe_rank_at_action: int = 0,
         enemy_max_base_spe: int = 0,
         turn_index: int = 1,
+        ally_move_priority: int = 0,
+        enemy_move_priority: int = 0,
     ) -> Optional[str]:
         """
         실제 교전 행동 순서(누가 먼저 기술 선언을 했는지)를 바탕으로
@@ -352,9 +401,13 @@ class BattleStateTracker:
         if first_actor not in ("ally", "enemy") or ally_eff_spe_at_action <= 0:
             return None
 
+        # 트릭룸 상태에서는 느린 쪽이 선공하므로 일반 스피드 역추론 비활성
+        if self.field.is_trick_room:
+            return None
+
         # 우선도 차이 확인 (한쪽이 선공기/후공기를 쓴 경우 스피드 비교 대상에서 제외)
-        a_prio = self.get_move_priority(ally_move_ko) if ally_move_ko else 0
-        e_prio = self.get_move_priority(enemy_move_ko) if enemy_move_ko else 0
+        a_prio = self.get_move_priority(ally_move_ko, calc_priority=ally_move_priority) if ally_move_ko else 0
+        e_prio = self.get_move_priority(enemy_move_ko, calc_priority=enemy_move_priority) if enemy_move_ko else 0
         if a_prio != e_prio:
             return None
         # 만약 상대 기술을 모르는 상태에서 아군이 선공기/후공기를 쓴 경우 보수적 제외
@@ -409,8 +462,8 @@ class BattleStateTracker:
     ) -> List[str]:
         """BATTLE_ACTIVE(교전/기절) 발생 시 실시간 체력 변화 기반 도구 소모 추론"""
         warnings = []
-        clean_a = ally_species_ko.replace("메가", "")
-        clean_e = enemy_species_ko.replace("메가", "")
+        clean_a = self.adapter.normalize_base_species_ko(ally_species_ko)
+        clean_e = self.adapter.normalize_base_species_ko(enemy_species_ko)
 
         a_mem = self.get_or_create_memory(clean_a, is_ally=True)
         e_mem = self.get_or_create_memory(clean_e, is_ally=False)
@@ -447,6 +500,7 @@ class BattleStateTracker:
         is_enemy_mega: bool = False,
         ally_sample: Optional[dict] = None,
         enemy_sample: Optional[dict] = None,
+        mega_species_info: Optional[dict] = None,
     ) -> List[str]:
         """
         새로운 커맨드 턴 시작 시 교체, 턴 수 누적, 가속 랭크업, 도구/특성 상태를 갱신합니다.
@@ -455,11 +509,16 @@ class BattleStateTracker:
         is_new_turn = (turn_index != self.current_turn)
         self.current_turn = turn_index
 
-        clean_a = ally_species_ko.replace("메가", "")
-        clean_e = enemy_species_ko.replace("메가", "")
+        clean_a = self.adapter.normalize_base_species_ko(ally_species_ko)
+        clean_e = self.adapter.normalize_base_species_ko(enemy_species_ko)
 
         ally_mem = self.get_or_create_memory(clean_a, is_ally=True)
         enemy_mem = self.get_or_create_memory(clean_e, is_ally=False)
+
+        ally_mem.current_form_ko = ally_species_ko
+        ally_mem.current_form_en = self.adapter.to_species_en(ally_species_ko)
+        enemy_mem.current_form_ko = enemy_species_ko
+        enemy_mem.current_form_en = self.adapter.to_species_en(enemy_species_ko)
 
         # 1. 아군 교체 감지 및 필드 턴 누적
         if self.current_ally_species != clean_a:
@@ -496,26 +555,31 @@ class BattleStateTracker:
                 ally_mem.item_en = self.adapter.to_item_en(ally_mem.item_ko)
                 ally_mem.item_status = "확정"
 
-        # 3. 메가진화 도구 & 특성 확정
-        if is_enemy_mega or "-mega" in enemy_mem.species_en.lower():
-            mega_stone_ko = f"{clean_e}나이트" if not clean_e.endswith("나이트") else clean_e
+        # 3. 메가진화 도구 & 특성 83종 자동 확정 (@smogon/calc 공식 메타데이터 기반)
+        if is_enemy_mega or self.adapter.is_mega_species(enemy_species_ko):
+            mega_stone_en = (mega_species_info or {}).get("megaStone", "")
+            if mega_stone_en:
+                mega_stone_ko = self.adapter.to_item_ko(mega_stone_en)
+            else:
+                mega_stone_ko = f"{clean_e}나이트" if not clean_e.endswith("나이트") else clean_e
             enemy_mem.item_ko = mega_stone_ko
-            enemy_mem.item_en = self.adapter.to_item_en(mega_stone_ko)
+            enemy_mem.item_en = mega_stone_en or self.adapter.to_item_en(mega_stone_ko)
             enemy_mem.item_status = "확정 🔥"
+            enemy_mem.scarf_possible = False
+            enemy_mem.suspected_scarf = False
 
-            # 메가진화 특성 매핑
-            if clean_e == "갸라도스":
-                enemy_mem.ability_ko = "틀깨기"
-                enemy_mem.ability_en = "Mold Breaker"
+            mega_ab_en = (mega_species_info or {}).get("ability", "")
+            if mega_ab_en:
+                enemy_mem.ability_en = mega_ab_en
+                enemy_mem.ability_ko = self.adapter.to_ability_ko(mega_ab_en)
                 enemy_mem.ability_status = "확정 🔥"
-            elif clean_e == "보만다":
-                enemy_mem.ability_ko = "스카이스킨"
-                enemy_mem.ability_en = "Aerilate"
-                enemy_mem.ability_status = "확정 🔥"
-            elif clean_e == "리자몽":
-                enemy_mem.ability_ko = "단단한발톱"
-                enemy_mem.ability_en = "Tough Claws"
-                enemy_mem.ability_status = "확정 🔥"
+                if mega_ab_en in _AUTO_WEATHER_ABILITY_MAP and not self.manual_weather_override:
+                    w_en, w_label = _AUTO_WEATHER_ABILITY_MAP[mega_ab_en]
+                    if self.field.weather != w_en:
+                        self.field.weather = w_en
+                        warnings.append(
+                            f"☀️ [필드 변화] 상대 {enemy_species_ko} 특성 '{enemy_mem.ability_ko}'으로 날씨 {w_label} 발동!"
+                        )
 
         # 4. 상대 특성 '가속(Speed Boost)' 시계열 랭크업 추적
         enemy_ability = enemy_mem.ability_ko or (enemy_sample.get("ability", "") if enemy_sample else "")
@@ -558,19 +622,55 @@ class BattleAdvisor:
         adapter: Optional[DataAdapter] = None,
         my_team_path: Optional[Union[str, Path]] = None,
         meta_samples_path: Optional[Union[str, Path]] = None,
+        active_team: Optional[str] = None,
     ):
         self.bridge = bridge
         self._owns_bridge = False
         self.adapter = adapter or DataAdapter()
         self.my_team_path = Path(my_team_path or MY_TEAM_PATH)
         self.meta_samples_path = Path(meta_samples_path) if meta_samples_path else None
+        self.active_team: Optional[str] = active_team
 
         self.tracker = BattleStateTracker(self.adapter)
 
         self._my_team: Dict[str, Any] = {}
         self._meta_samples: Dict[str, Any] = {}
-        self._neutral_spe_cache: Dict[str, int] = {}
+        self._speed_tier_cache: Dict[tuple, Tuple[List[Tuple[str, int, int]], Optional[int]]] = {}
+        self._move_priority_cache: Dict[str, int] = {}
         self.reload_data()
+
+    def list_teams(self) -> List[str]:
+        """my_team.json에 등록된 팀 키 목록(team1, team2 등)을 반환합니다."""
+        return [k for k, v in self._my_team.items() if isinstance(v, list)]
+
+    def set_active_team(self, team_name: str) -> None:
+        """활성 팀을 지정합니다."""
+        if team_name not in self._my_team:
+            raise ValueError(f"존재하지 않는 팀입니다: {team_name} (사용 가능: {self.list_teams()})")
+        self.active_team = team_name
+
+    def get_move_priority(self, move_ko: str) -> int:
+        """기술명의 우선도를 @smogon/calc 우선도와 폴백 테이블로 조회합니다."""
+        if not move_ko:
+            return 0
+        if move_ko in self._move_priority_cache:
+            return self._move_priority_cache[move_ko]
+
+        calc_prio = 0
+        move_en = self.adapter.to_move_en(move_ko)
+        if move_en and move_en != move_ko:
+            try:
+                bridge = self._get_or_create_bridge()
+                dummy = PokemonInput(species="Pikachu", level=50)
+                res = bridge.calculate(CalcRequest(attacker=dummy, defender=dummy, move=move_en, gen=0))
+                if res.ok:
+                    calc_prio = res.move_priority
+            except Exception:
+                calc_prio = 0
+
+        prio = self.tracker.get_move_priority(move_ko, calc_priority=calc_prio)
+        self._move_priority_cache[move_ko] = prio
+        return prio
 
     def reset_session(self) -> None:
         """새 배틀 세션을 위해 상태 추적기를 초기화합니다."""
@@ -609,8 +709,21 @@ class BattleAdvisor:
         self.close()
 
     def find_ally_sample(self, species_ko: str) -> Optional[dict]:
-        """내 파티에서 해당 한글 종족명의 샘플을 조회합니다 (팀 단위 'team1' 및 개별 키 모두 지원)."""
-        clean_name = species_ko.replace("메가", "")
+        """내 파티에서 해당 한글 종족명의 샘플을 조회합니다 (active_team 우선 탐색 후 전체 폴백)."""
+        clean_name = self.adapter.normalize_base_species_ko(species_ko)
+
+        # 0. active_team이 지정되어 있으면 해당 팀만 우선 탐색
+        if self.active_team and self.active_team in self._my_team:
+            team_val = self._my_team[self.active_team]
+            if isinstance(team_val, list):
+                for member in team_val:
+                    if isinstance(member, dict) and member.get("name") in (species_ko, clean_name):
+                        return member
+            elif isinstance(team_val, dict):
+                if species_ko in team_val:
+                    return team_val[species_ko]
+                if clean_name in team_val:
+                    return team_val[clean_name]
 
         # 1. 팀 단위 리스트 구조 (예: {"team1": [ {...}, ... ]}) 탐색
         for key, val in self._my_team.items():
@@ -638,7 +751,7 @@ class BattleAdvisor:
         """상대 메타 샘플에서 해당 한글 종족명의 대표 샘플을 조회합니다."""
         if species_ko in self._meta_samples and self._meta_samples[species_ko]:
             return self._meta_samples[species_ko][0]
-        base_name = species_ko.replace("메가", "")
+        base_name = self.adapter.normalize_base_species_ko(species_ko)
         if base_name in self._meta_samples and self._meta_samples[base_name]:
             return self._meta_samples[base_name][0]
         return None
@@ -705,12 +818,30 @@ class BattleAdvisor:
         species_en: str,
         enemy_boosts: Optional[Boosts] = None,
         enemy_ability: Optional[str] = None,
+        enemy_status: Optional[str] = None,
+        field: Optional[FieldInput] = None,
         include_scarf: bool = True,
     ) -> Tuple[List[Tuple[str, int, int]], Optional[int]]:
         """
-        @smogon/calc 를 통해 상대 종족의 티어별 (라벨, 0랭크 기본스피드, 랭크·도구·특성 반영 최종스피드) 및
-        최속 스카프 참고 스피드를 직접 산출합니다.
+        @smogon/calc 를 통해 상대 종족의 티어별 (라벨, 0랭크 기본스피드, 랭크·도구·특성·필드·상태 반영 최종스피드) 및
+        최속 스카프 참고 스피드를 직접 산출합니다 (동일 조건은 캐시에서 반환).
         """
+        b = enemy_boosts or Boosts()
+        boosts_key = (b.atk, b.def_, b.spa, b.spd, b.spe)
+        cache_key = (
+            species_en,
+            boosts_key,
+            enemy_ability or "",
+            enemy_status or "",
+            (field.weather if field else "") or "",
+            (field.terrain if field else "") or "",
+            bool(field.enemy_tailwind) if field else False,
+            include_scarf,
+        )
+        if cache_key in self._speed_tier_cache:
+            cached_tiers, cached_scarf = self._speed_tier_cache[cache_key]
+            return list(cached_tiers), cached_scarf
+
         bridge = self._get_or_create_bridge()
         dummy_atk = PokemonInput(species="Pikachu", level=50)
         move_en = self.adapter.to_move_en("몸통박치기") or "Tackle"
@@ -729,9 +860,10 @@ class BattleAdvisor:
                 evs=evs,
                 boosts=enemy_boosts,
                 ability=enemy_ability,
+                status=enemy_status,
                 item=item,
             )
-            res = bridge.calculate(CalcRequest(attacker=dummy_atk, defender=dfn, move=move_en, gen=0))
+            res = bridge.calculate(CalcRequest(attacker=dummy_atk, defender=dfn, move=move_en, field=field, gen=0))
             if res.ok:
                 raw_spe = int(res.defender_raw_stats.get("spe", 100))
                 eff_spe = int(res.defender_stats.get("spe", raw_spe))
@@ -748,12 +880,14 @@ class BattleAdvisor:
                 evs=StatSpread(spe=32),
                 boosts=enemy_boosts,
                 ability=enemy_ability,
+                status=enemy_status,
                 item="Choice Scarf",
             )
-            res_s = bridge.calculate(CalcRequest(attacker=dummy_atk, defender=dfn_scarf, move=move_en, gen=0))
+            res_s = bridge.calculate(CalcRequest(attacker=dummy_atk, defender=dfn_scarf, move=move_en, field=field, gen=0))
             if res_s.ok:
                 scarf_spe = int(res_s.defender_stats.get("spe", 150))
 
+        self._speed_tier_cache[cache_key] = (list(tiers), scarf_spe)
         return tiers, scarf_spe
 
     def _build_ally_input(self, ally_species_ko: str, is_ally_mega: bool = False) -> Tuple[Optional[dict], PokemonInput]:
@@ -773,6 +907,7 @@ class BattleAdvisor:
         if ally_mem.item_status == "소모됨 ❌":
             ally_input.item = None
         ally_input.boosts = ally_mem.boosts
+        ally_input.status = ally_mem.status
         return ally_sample, ally_input
 
     def infer_enemy_bulk(
@@ -805,32 +940,27 @@ class BattleAdvisor:
 
         enemy_mem = self.tracker.get_or_create_memory(enemy_species_ko, is_ally=False)
         enemy_en = self.adapter.to_species_en(enemy_species_ko)
-        if is_enemy_mega and "-Mega" not in enemy_en:
-            mega_en = self.adapter.to_species_en(f"메가{enemy_species_ko.replace('메가', '')}")
-            if mega_en and "-Mega" in mega_en:
+        if is_enemy_mega and "-mega" not in enemy_en.lower():
+            base_ko = self.adapter.normalize_base_species_ko(enemy_species_ko)
+            mega_en = self.adapter.to_species_en(f"메가{base_ko}")
+            if mega_en and "-mega" in mega_en.lower():
                 enemy_en = mega_en
 
-        # 먼저 카테고리(물리 vs 특수) 판별
-        probe_def = PokemonInput(species=enemy_en, level=50, boosts=enemy_boosts)
-        probe_res = bridge.calculate(CalcRequest(attacker=ally_input, defender=probe_def, move=move_en, gen=0))
+        # 먼저 카테고리(물리 vs 특수) 판별 (현재 필드 위 포켓몬이므로 입장 장판 제외)
+        active_field = self.tracker.field.without_entry_hazards()
+        probe_def = PokemonInput(
+            species=enemy_en,
+            level=50,
+            boosts=enemy_boosts,
+            status=enemy_mem.status,
+        )
+        probe_res = bridge.calculate(
+            CalcRequest(attacker=ally_input, defender=probe_def, move=move_en, field=active_field, gen=0)
+        )
         if not probe_res.ok or probe_res.move_category == "Status":
             return None
 
-        is_physical = (probe_res.move_category == "Physical")
-        if is_physical:
-            presets = [
-                ("H2 B0 (딜러형)", "명랑", StatSpread(hp=2, atk=32, spe=32)),
-                ("H32 B0 (H투자)", "고집", StatSpread(hp=32, atk=32, spe=2)),
-                ("H32 B32 (무보정HB)", "고집", StatSpread(hp=32, atk=2, def_=32)),
-                ("H32 B32+ (보정HB)", "장난꾸러기", StatSpread(hp=32, atk=2, def_=32)),
-            ]
-        else:
-            presets = [
-                ("H2 D0 (딜러형)", "겁쟁이", StatSpread(hp=2, spa=32, spe=32)),
-                ("H32 D0 (H투자)", "조심", StatSpread(hp=32, spa=32, spe=2)),
-                ("H32 D32 (무보정HD)", "조심", StatSpread(hp=32, atk=0, spd=32, spa=2)),
-                ("H32 D32+ (보정HD)", "차분", StatSpread(hp=32, atk=0, spd=32, spa=2)),
-            ]
+        presets = _PHYSICAL_BULK_PRESETS if probe_res.move_category == "Physical" else _SPECIAL_BULK_PRESETS
 
         matched: List[Tuple[str, str, StatSpread]] = []
         tol = 2.5  # 인게임 퍼센트 내림/반올림 및 난수 여유 오차
@@ -842,10 +972,15 @@ class BattleAdvisor:
                 nature=self.adapter.to_nature_en(nat_ko),
                 evs=evs,
                 boosts=enemy_boosts,
+                status=enemy_mem.status,
             )
             if enemy_mem.item_status == "확정 🔥" and enemy_mem.item_en:
                 dfn.item = enemy_mem.item_en
-            res = bridge.calculate(CalcRequest(attacker=ally_input, defender=dfn, move=move_en, gen=0))
+            if enemy_mem.ability_status == "확정 🔥" and enemy_mem.ability_en:
+                dfn.ability = enemy_mem.ability_en
+            res = bridge.calculate(
+                CalcRequest(attacker=ally_input, defender=dfn, move=move_en, field=active_field, gen=0)
+            )
             if not res.ok:
                 continue
             max_hp = int(res.defender_stats.get("hp", 150))
@@ -894,6 +1029,116 @@ class BattleAdvisor:
         enemy_mem.bulk_inference_note = f"🛡️ [내구 역산] 상대 {enemy_species_ko}: {bulk_desc}"
         return enemy_mem.bulk_inference_note
 
+    def set_field(self, **kwargs: Any) -> FieldInput:
+        """날씨/필드/트릭룸/벽/순풍/스텔스록 등 필드 상태를 수동 지정합니다."""
+        for k, v in kwargs.items():
+            if not hasattr(self.tracker.field, k):
+                raise ValueError(f"알 수 없는 필드 속성입니다: {k}")
+            setattr(self.tracker.field, k, v)
+            if k == "weather":
+                self.tracker.manual_weather_override = True
+        return self.tracker.field
+
+    def clear_field(self) -> FieldInput:
+        """필드 상태 및 수동 날씨 오버라이드를 초기화합니다."""
+        self.tracker.field = FieldInput()
+        self.tracker.manual_weather_override = False
+        return self.tracker.field
+
+    def set_pokemon_boosts(self, species_ko: str, is_ally: bool = False, **boosts: int) -> Boosts:
+        """특정 포켓몬의 능력치 랭크(-6~+6)를 수동 지정합니다."""
+        mem = self.tracker.get_or_create_memory(species_ko, is_ally=is_ally)
+        alias = {"def": "def_"}
+        for k, v in boosts.items():
+            attr = alias.get(k, k)
+            if not hasattr(mem.boosts, attr):
+                raise ValueError(f"알 수 없는 랭크 속성입니다: {k}")
+            setattr(mem.boosts, attr, max(-6, min(6, int(v))))
+        return mem.boosts
+
+    def set_pokemon_status(self, species_ko: str, is_ally: bool = False, status: Optional[str] = None) -> None:
+        """특정 포켓몬의 상태이상('brn', 'par', 'psn', 'tox', 'slp', 'frz', None)을 수동 지정합니다."""
+        mem = self.tracker.get_or_create_memory(species_ko, is_ally=is_ally)
+        mem.status = status or None
+
+    def set_enemy_override(
+        self,
+        species_ko: str,
+        item_ko: Optional[str] = None,
+        ability_ko: Optional[str] = None,
+        bulk_preset: Optional[str] = None,
+        add_move_ko: Optional[str] = None,
+    ) -> PokemonBattleMemory:
+        """GUI에서 상대 도구/특성/내구 프리셋/확인된 기술을 수동 보정합니다."""
+        mem = self.tracker.get_or_create_memory(species_ko, is_ally=False)
+
+        if item_ko is not None:
+            if item_ko == "":
+                mem.item_ko = ""
+                mem.item_en = ""
+                mem.item_status = "추정"
+                mem.scarf_possible = True
+            else:
+                mem.item_ko = item_ko
+                mem.item_en = self.adapter.to_item_en(item_ko)
+                mem.item_status = "확정 🔥"
+                if item_ko != "구애스카프":
+                    mem.scarf_possible = False
+                    mem.suspected_scarf = False
+
+        if ability_ko is not None:
+            if ability_ko == "":
+                mem.ability_ko = ""
+                mem.ability_en = ""
+                mem.ability_status = "추정"
+            else:
+                mem.ability_ko = ability_ko
+                mem.ability_en = self.adapter.to_ability_en(ability_ko)
+                mem.ability_status = "확정 🔥"
+
+        if bulk_preset is not None:
+            if bulk_preset == "":
+                mem.inferred_bulk_label = ""
+                mem.inferred_bulk_candidates = None
+                mem.inferred_defender_nature = None
+                mem.inferred_defender_evs = None
+                mem.bulk_inference_note = ""
+            else:
+                key = " ".join(bulk_preset.strip().split()[:2])
+                if key not in _BULK_OVERRIDE_PRESETS:
+                    raise ValueError(f"지원하지 않는 내구 프리셋입니다: {bulk_preset} (지원: {list(_BULK_OVERRIDE_PRESETS.keys())})")
+                label, nat_ko, evs = _BULK_OVERRIDE_PRESETS[key]
+                mem.inferred_bulk_label = f"{key} (수동 지정)"
+                mem.inferred_bulk_candidates = {label}
+                mem.inferred_defender_nature = nat_ko
+                mem.inferred_defender_evs = evs
+                mem.bulk_inference_note = f"🛡️ [내구 수동 지정] 상대 {mem.species_ko}: {key}"
+
+        if add_move_ko:
+            if add_move_ko not in mem.used_moves:
+                mem.used_moves.append(add_move_ko)
+
+        return mem
+
+    def get_battle_snapshot(self) -> dict:
+        """GUI 및 외부 소비자용 JSON 직렬화 가능한 배틀 상태 스냅샷을 반환합니다."""
+        def _serialize_mem(m: PokemonBattleMemory) -> dict:
+            d = asdict(m)
+            if m.inferred_bulk_candidates is not None:
+                d["inferred_bulk_candidates"] = sorted(m.inferred_bulk_candidates)
+            return d
+
+        return {
+            "current_turn": self.tracker.current_turn,
+            "active_team": self.active_team,
+            "active_ally": self.tracker.current_ally_species,
+            "active_enemy": self.tracker.current_enemy_species,
+            "field": asdict(self.tracker.field),
+            "manual_weather_override": self.tracker.manual_weather_override,
+            "ally_memories": {k: _serialize_mem(v) for k, v in self.tracker.ally_memories.items()},
+            "enemy_memories": {k: _serialize_mem(v) for k, v in self.tracker.enemy_memories.items()},
+        }
+
     def evaluate_turn(
         self,
         ally_species_ko: str,
@@ -906,6 +1151,7 @@ class BattleAdvisor:
         is_ally_mega: bool = False,
         is_enemy_mega: bool = False,
         extra_warnings: Optional[List[str]] = None,
+        simulate_ally_mega: bool = False,
     ) -> TurnDecisionBrief:
         """
         한 턴의 실시간 데미지 및 다중 스피드 티어/내구 역추론 의사결정 브리핑을 생성합니다.
@@ -915,6 +1161,19 @@ class BattleAdvisor:
         # 1. 아군 샘플 로드 (상대 샘플은 메타 미연동 원칙에 따라 비움)
         ally_sample = self.find_ally_sample(ally_species_ko)
         enemy_sample = self.find_enemy_sample(enemy_species_ko)
+
+        # 메가진화 공식 메타데이터(메가스톤·특성) 조회
+        enemy_mega_flag = is_enemy_mega or self.adapter.is_mega_species(enemy_species_ko)
+        mega_info: Optional[dict] = None
+        if enemy_mega_flag:
+            enemy_mega_en = self.adapter.to_species_en(enemy_species_ko)
+            if "-mega" not in enemy_mega_en.lower():
+                base_ko = self.adapter.normalize_base_species_ko(enemy_species_ko)
+                cand_mega_en = self.adapter.to_species_en(f"메가{base_ko}")
+                if cand_mega_en and "-mega" in cand_mega_en.lower():
+                    enemy_mega_en = cand_mega_en
+            if "-mega" in enemy_mega_en.lower():
+                mega_info = bridge.get_species_info(enemy_mega_en, gen=0)
 
         # 2. 실시간 시계열 상태 추적 (교체 감지, 턴수 누적, 가속 랭크업, 도구/특성 상태 갱신)
         turn_num = turn_index if turn_index is not None else 1
@@ -926,9 +1185,10 @@ class BattleAdvisor:
             ally_max_hp=ally_max_hp,
             enemy_hp_percent=enemy_hp_percent,
             is_ally_mega=is_ally_mega,
-            is_enemy_mega=is_enemy_mega,
+            is_enemy_mega=enemy_mega_flag,
             ally_sample=ally_sample,
             enemy_sample=enemy_sample,
+            mega_species_info=mega_info,
         )
         if extra_warnings:
             for ew in extra_warnings:
@@ -938,17 +1198,19 @@ class BattleAdvisor:
         ally_mem = self.tracker.get_or_create_memory(ally_species_ko, is_ally=True)
         enemy_mem = self.tracker.get_or_create_memory(enemy_species_ko, is_ally=False)
 
-        # 아군 PokemonInput 구성
-        _, ally_input = self._build_ally_input(ally_species_ko, is_ally_mega=is_ally_mega)
+        # 아군 PokemonInput 구성 (simulate_ally_mega=True면 상태 오염 없이 메가폼 계산 시뮬레이션)
+        use_ally_mega = is_ally_mega or simulate_ally_mega
+        _, ally_input = self._build_ally_input(ally_species_ko, is_ally_mega=use_ally_mega)
 
         # 상대 PokemonInput 구성 (역추론된 내구 스펙 우선 반영, 없으면 기본 스펙)
         if enemy_sample:
-            enemy_input = self.adapter.sample_to_pokemon_input(enemy_sample, use_mega=is_enemy_mega)
+            enemy_input = self.adapter.sample_to_pokemon_input(enemy_sample, use_mega=enemy_mega_flag)
         else:
             s_en = self.adapter.to_species_en(enemy_species_ko)
-            if is_enemy_mega and "-Mega" not in s_en:
-                mega_en = self.adapter.to_species_en(f"메가{enemy_species_ko.replace('메가', '')}")
-                if mega_en and "-Mega" in mega_en:
+            if enemy_mega_flag and "-mega" not in s_en.lower():
+                base_ko = self.adapter.normalize_base_species_ko(enemy_species_ko)
+                mega_en = self.adapter.to_species_en(f"메가{base_ko}")
+                if mega_en and "-mega" in mega_en.lower():
                     s_en = mega_en
             if enemy_mem.inferred_defender_evs is not None and enemy_mem.inferred_defender_nature:
                 enemy_input = PokemonInput(
@@ -965,18 +1227,27 @@ class BattleAdvisor:
                     evs=StatSpread(hp=2, atk=32, spe=32),
                 )
         enemy_input.boosts = enemy_mem.boosts
+        enemy_input.status = enemy_mem.status
 
-        # 상대 도구 추정 제거: 인게임 확정된 도구(메가스톤 등)만 전달
+        # 상대 도구/특성 확정 반영
         if enemy_mem.item_status == "확정 🔥" and enemy_mem.item_en:
             enemy_input.item = enemy_mem.item_en
         else:
             enemy_input.item = None
 
-        # 3. 양측 스피드(랭크·도구·특성·필드 모두 반영된 @smogon/calc stats.spe) 및 최대 HP 산출
+        if enemy_mem.ability_en and (
+            enemy_mem.ability_status in ("확정 🔥", "대기") or "발동" in enemy_mem.ability_status
+        ):
+            enemy_input.ability = enemy_mem.ability_en
+
+        # 3. 양측 스피드(랭크·도구·특성·필드·상태이상 모두 반영된 @smogon/calc stats.spe) 및 최대 HP 산출
+        # 현재 필드 위에 이미 나와 있는 포켓몬의 턴 계산에서는 입장 장판(스텔스록/압정)을 제외
+        field_state = self.tracker.field.without_entry_hazards()
         dummy_req = CalcRequest(
             attacker=ally_input,
             defender=enemy_input,
             move=self.adapter.to_move_en("몸통박치기") or "Tackle",
+            field=field_state,
             gen=0,
         )
         dummy_res = bridge.calculate(dummy_req)
@@ -995,10 +1266,13 @@ class BattleAdvisor:
             species_en=enemy_input.species,
             enemy_boosts=enemy_mem.boosts,
             enemy_ability=enemy_input.ability,
+            enemy_status=enemy_mem.status,
+            field=field_state,
             include_scarf=want_scarf_ref,
         )
         enemy_max_base = raw_tiers[0][1]
         e_spe_rank = enemy_mem.boosts.spe
+        is_trick_room = bool(field_state.is_trick_room)
 
         speed_tiers: List[SpeedTier] = []
         for lbl, b_spe, eff_spe in raw_tiers:
@@ -1011,12 +1285,21 @@ class BattleAdvisor:
                 elim = True
                 elim_reason = f"후공 역추론 배제 (≥{enemy_mem.min_possible_base_spe})"
 
-            if ally_spe > eff_spe:
-                rel = "ally_faster"
-            elif ally_spe < eff_spe:
-                rel = "enemy_faster"
+            if is_trick_room:
+                if ally_spe < eff_spe:
+                    rel = "ally_faster"
+                elif ally_spe > eff_spe:
+                    rel = "enemy_faster"
+                else:
+                    rel = "speed_tie"
             else:
-                rel = "speed_tie"
+                if ally_spe > eff_spe:
+                    rel = "ally_faster"
+                elif ally_spe < eff_spe:
+                    rel = "enemy_faster"
+                else:
+                    rel = "speed_tie"
+
             speed_tiers.append(
                 SpeedTier(
                     label=lbl,
@@ -1034,14 +1317,15 @@ class BattleAdvisor:
         enemy_base_spe = valid_tiers[0].base_spe
 
         # 0랭크 대비 선후공 역전 체크 (최속/생존 최고 티어 기준)
-        base_faster = (ally_base_spe > enemy_base_spe)
+        base_faster = (ally_base_spe < enemy_base_spe) if is_trick_room else (ally_base_spe > enemy_base_spe)
         # 실전 비교: 최속 및 준속 모두 대비 상태 판단
         valid_main_tiers = [t for t in valid_tiers if t.label in ("최속", "준속")] or valid_tiers
-        all_faster = all(ally_spe > t.effective_spe for t in valid_tiers)
-        main_slower = all(ally_spe < t.effective_spe for t in valid_main_tiers)
+        all_faster = all(t.relation == "ally_faster" for t in valid_tiers)
+        main_slower = all(t.relation == "enemy_faster" for t in valid_main_tiers)
 
         ally_rank_str = f" [+{ally_mem.boosts.spe}랭크]" if ally_mem.boosts.spe > 0 else (f" [{ally_mem.boosts.spe}랭크]" if ally_mem.boosts.spe < 0 else "")
         enemy_rank_str = f" [+{e_spe_rank}랭크]" if e_spe_rank > 0 else (f" [{e_spe_rank}랭크]" if e_spe_rank < 0 else "")
+        tr_tag = " [🔄트릭룸]" if is_trick_room else ""
 
         if all_faster:
             speed_rel = "ally_faster"
@@ -1053,17 +1337,17 @@ class BattleAdvisor:
                 )
                 scarf_note = "·스카프 배제" if not enemy_mem.scarf_possible else ""
                 speed_desc = (
-                    f"선공 🏃 (아군 {ally_spe}{ally_rank_str} vs 상대 ≤{bound_eff}{enemy_rank_str} [최속{scarf_note} ✅])"
+                    f"선공 🏃 (아군 {ally_spe}{ally_rank_str} vs 상대 ≤{bound_eff}{enemy_rank_str} [최속{scarf_note} ✅]){tr_tag}"
                 )
             else:
                 speed_desc = (
-                    f"선공 🏃 (아군 {ally_spe}{ally_rank_str} vs 최속 {speed_tiers[0].effective_spe}{enemy_rank_str} / 준속 {speed_tiers[1].effective_spe}{enemy_rank_str})"
+                    f"선공 🏃 (아군 {ally_spe}{ally_rank_str} vs 최속 {speed_tiers[0].effective_spe}{enemy_rank_str} / 준속 {speed_tiers[1].effective_spe}{enemy_rank_str}){tr_tag}"
                 )
         elif main_slower:
             speed_rel = "enemy_faster"
             tier_strs = [f"{t.label} {t.effective_spe}" for t in valid_main_tiers]
             speed_desc = (
-                f"후공 🐢 (아군 {ally_spe}{ally_rank_str} vs {' / '.join(tier_strs)}{enemy_rank_str})"
+                f"후공 🐢 (아군 {ally_spe}{ally_rank_str} vs {' / '.join(tier_strs)}{enemy_rank_str}){tr_tag}"
             )
         else:
             speed_rel = "mixed"
@@ -1072,7 +1356,7 @@ class BattleAdvisor:
                 badge = "선공🏃" if t.relation == "ally_faster" else ("후공🐢" if t.relation == "enemy_faster" else "동속🎲")
                 parts.append(f"{t.label} {t.effective_spe}[{badge}]")
             scarf_str = f" | 스카프 {scarf_ref}" if scarf_ref else ""
-            speed_desc = f"유동 ⚖️ (아군 {ally_spe}{ally_rank_str} vs {' / '.join(parts)}{enemy_rank_str}{scarf_str})"
+            speed_desc = f"유동 ⚖️ (아군 {ally_spe}{ally_rank_str} vs {' / '.join(parts)}{enemy_rank_str}{scarf_str}){tr_tag}"
 
         if enemy_mem.suspected_scarf:
             speed_desc += " 🚨스카프 의심"
@@ -1117,6 +1401,7 @@ class BattleAdvisor:
             evs=enemy_input.evs,
             ivs=enemy_input.ivs,
             boosts=enemy_input.boosts,
+            status=enemy_input.status,
             cur_hp=enemy_cur_hp,
         )
 
@@ -1128,11 +1413,14 @@ class BattleAdvisor:
                 attacker=ally_input,
                 defender=defender_with_cur_hp,
                 move=m_en,
+                field=field_state,
                 gen=0,
             )
             res = bridge.calculate(req)
             if not res.ok:
                 continue
+
+            self._move_priority_cache[m_ko] = res.move_priority
 
             if res.move_category == "Status":
                 ally_status_moves.append(m_ko)
@@ -1157,24 +1445,79 @@ class BattleAdvisor:
                 )
             )
 
-        # 5. 상대 공격 기술 피격 계산: 상대 기술 추정은 배제 (정식 메타 데이터 연동 시 처리)
+        # 5. 자막으로 확인된 상대 공격 기술 피격 계산 (상대 ➔ 아군)
         defense_moves: List[MoveCalcBrief] = []
         enemy_status_moves: List[str] = []
+        if enemy_mem.used_moves:
+            ally_with_cur_hp = copy.deepcopy(ally_input)
+            ally_with_cur_hp.cur_hp = ally_cur_hp
+            swapped_field = field_state.swapped()
+
+            for em_ko in enemy_mem.used_moves:
+                em_en = self.adapter.to_move_en(em_ko)
+                if not em_en or em_en == em_ko:
+                    continue
+                d_req = CalcRequest(
+                    attacker=enemy_input,
+                    defender=ally_with_cur_hp,
+                    move=em_en,
+                    field=swapped_field,
+                    gen=0,
+                )
+                d_res = bridge.calculate(d_req)
+                if not d_res.ok:
+                    continue
+
+                self._move_priority_cache[em_ko] = d_res.move_priority
+
+                if d_res.move_category == "Status":
+                    enemy_status_moves.append(em_ko)
+                    continue
+
+                min_d, max_d = self._parse_damage_range(d_res.damage)
+                is_ko = (min_d >= ally_cur_hp) if ally_cur_hp > 0 else False
+                ko_desc = self._translate_ko_desc(d_res.full_desc or d_res.desc)
+                if not ko_desc and is_ko:
+                    ko_desc = "💥 확정 1타 (KO)"
+
+                defense_moves.append(
+                    MoveCalcBrief(
+                        move_ko=em_ko,
+                        move_en=em_en,
+                        damage_range=(min_d, max_d),
+                        percent_range_str=d_res.move_desc or f"{min_d}~{max_d}",
+                        ko_desc=ko_desc,
+                        full_desc=d_res.full_desc or d_res.desc,
+                        category=d_res.move_category or "Physical",
+                        is_ko=is_ko,
+                    )
+                )
 
         ally_pct = (ally_cur_hp / float(ally_max_hp) * 100.0) if ally_max_hp > 0 else 0.0
         ally_boost_desc = self.tracker.format_boosts(ally_mem.boosts)
 
+        display_ally_ko = (
+            self.adapter.to_species_ko(ally_input.species)
+            if (simulate_ally_mega and not is_ally_mega and self.adapter.is_mega_species(ally_input.species))
+            else ally_species_ko
+        )
+        display_ally_ability = (
+            self.adapter.to_ability_ko(ally_input.ability)
+            if (simulate_ally_mega and not is_ally_mega and ally_input.ability)
+            else ally_mem.ability_ko
+        )
+
         return TurnDecisionBrief(
             turn_index=turn_index,
             timestamp_sec=timestamp_sec,
-            ally_species_ko=ally_species_ko,
+            ally_species_ko=display_ally_ko,
             ally_species_en=ally_input.species,
             ally_cur_hp=ally_cur_hp,
             ally_max_hp=ally_max_hp,
             ally_hp_percent=ally_pct,
             ally_speed=ally_spe,
             ally_item=ally_mem.item_ko,
-            ally_ability=ally_mem.ability_ko,
+            ally_ability=display_ally_ability,
             ally_boost_desc=ally_boost_desc,
             enemy_species_ko=enemy_species_ko,
             enemy_species_en=enemy_input.species,

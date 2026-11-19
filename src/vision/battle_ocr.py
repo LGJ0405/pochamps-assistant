@@ -287,7 +287,7 @@ _HIT_COUNT_RE = re.compile(r"(\d)\s*번\s*맞았다")
 @dataclass
 class BattleSubtitleEvent:
     """배틀 중 하단 자막에서 파싱된 단일 이벤트"""
-    event_type: str  # "move_use", "stat_change", "hit_count", "critical", "stealth_rock", "forced_switch"
+    event_type: str  # "move_use", "stat_change", "hit_count", "critical", "stealth_rock", "stealth_rock_damage", "forced_switch"
     is_ally: Optional[bool] = None
     actor_ko: str = ""
     move_ko: str = ""
@@ -388,9 +388,38 @@ class BattleSubtitleOCR:
             events.append(BattleSubtitleEvent(event_type="forced_switch", raw_texts=list(lines)))
             return events
 
-        # 4. 스텔스록 ("뾰족한 바위가 박혔다!")
+        # 4. 스텔스록 설치 vs 입장 피격 구분
         if "뾰족한" in joined and "바위가" in joined:
-            events.append(BattleSubtitleEvent(event_type="stealth_rock", raw_texts=list(lines)))
+            if "떠다니" in joined or "시작" in joined:
+                if "우리" in joined or "아군" in joined:
+                    is_ally: Optional[bool] = True
+                elif "상대" in joined:
+                    is_ally = False
+                else:
+                    is_ally = None
+                events.append(
+                    BattleSubtitleEvent(
+                        event_type="stealth_rock",
+                        is_ally=is_ally,
+                        raw_texts=list(lines),
+                    )
+                )
+            else:
+                is_enemy_prefix = ("상대" in joined)
+                actor_part = joined.split("뾰족한")[0]
+                is_ally_target = self._resolve_is_ally(
+                    is_enemy_prefix,
+                    actor_part,
+                    ally_species_ko,
+                    enemy_species_ko,
+                )
+                events.append(
+                    BattleSubtitleEvent(
+                        event_type="stealth_rock_damage",
+                        is_ally=is_ally_target,
+                        raw_texts=list(lines),
+                    )
+                )
             return events
 
         # 5. 능력치 랭크 변화 ("한카리아스의 스피드가 올라갔다!")
@@ -450,8 +479,8 @@ class BattleSubtitleOCR:
         """'상대' 접두사 및 양측 종족명을 교차 확인해 아군/상대 여부를 결정합니다."""
         if is_enemy_prefix:
             return False
-        clean_a = ally_species_ko.replace("메가", "")
-        clean_e = enemy_species_ko.replace("메가", "")
+        clean_a = re.sub(r"^메가(?!니움)", "", ally_species_ko)
+        clean_e = re.sub(r"^메가(?!니움)", "", enemy_species_ko)
         if clean_a and clean_e and clean_a != clean_e:
             if clean_e in actor_ko and clean_a not in actor_ko:
                 return False

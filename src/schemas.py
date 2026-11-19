@@ -93,13 +93,22 @@ class FieldInput:
     weather: Optional[str] = None        # 'Sun', 'Rain', 'Sand', 'Hail', 'Snow'
     terrain: Optional[str] = None        # 'Electric', 'Grassy', 'Misty', 'Psychic'
     is_gravity: bool = False
-    # 공격 측 조건
+    is_trick_room: bool = False
+    # 방어 측(상대) 조건
     is_reflect: bool = False
     is_light_screen: bool = False
     is_aurora_veil: bool = False
+    enemy_tailwind: bool = False
     # 스텔스록, 압정 등은 방어 측
     is_stealth_rock: bool = False
     spikes: int = 0                      # 0~3
+    # 공격 측(아군) 조건
+    ally_reflect: bool = False
+    ally_light_screen: bool = False
+    ally_aurora_veil: bool = False
+    ally_tailwind: bool = False
+    ally_stealth_rock: bool = False
+    ally_spikes: int = 0
 
     def to_dict(self) -> dict:
         d: dict = {}
@@ -109,6 +118,26 @@ class FieldInput:
             d["terrain"] = self.terrain
         if self.is_gravity:
             d["isGravity"] = True
+        if self.is_trick_room:
+            d["isTrickRoom"] = True
+
+        # 공격 측 사이드
+        attacker_side: dict = {}
+        if self.ally_reflect:
+            attacker_side["isReflect"] = True
+        if self.ally_light_screen:
+            attacker_side["isLightScreen"] = True
+        if self.ally_aurora_veil:
+            attacker_side["isAuroraVeil"] = True
+        if self.ally_tailwind:
+            attacker_side["isTailwind"] = True
+        if self.ally_stealth_rock:
+            attacker_side["isSR"] = True
+        if self.ally_spikes:
+            attacker_side["spikes"] = self.ally_spikes
+        if attacker_side:
+            d["attackerSide"] = attacker_side
+
         # 방어 측 사이드
         defender_side: dict = {}
         if self.is_reflect:
@@ -117,6 +146,8 @@ class FieldInput:
             defender_side["isLightScreen"] = True
         if self.is_aurora_veil:
             defender_side["isAuroraVeil"] = True
+        if self.enemy_tailwind:
+            defender_side["isTailwind"] = True
         if self.is_stealth_rock:
             defender_side["isSR"] = True
         if self.spikes:
@@ -124,6 +155,48 @@ class FieldInput:
         if defender_side:
             d["defenderSide"] = defender_side
         return d
+
+    def swapped(self) -> "FieldInput":
+        """공격 측과 방어 측 사이드 조건을 맞바꾼 사본을 반환합니다 (피격 계산용)."""
+        return FieldInput(
+            weather=self.weather,
+            terrain=self.terrain,
+            is_gravity=self.is_gravity,
+            is_trick_room=self.is_trick_room,
+            is_reflect=self.ally_reflect,
+            is_light_screen=self.ally_light_screen,
+            is_aurora_veil=self.ally_aurora_veil,
+            enemy_tailwind=self.ally_tailwind,
+            is_stealth_rock=self.ally_stealth_rock,
+            spikes=self.ally_spikes,
+            ally_reflect=self.is_reflect,
+            ally_light_screen=self.is_light_screen,
+            ally_aurora_veil=self.is_aurora_veil,
+            ally_tailwind=self.enemy_tailwind,
+            ally_stealth_rock=self.is_stealth_rock,
+            ally_spikes=self.spikes,
+        )
+
+    def without_entry_hazards(self) -> "FieldInput":
+        """현재 필드 위에 이미 나와 있는 포켓몬의 턴 계산용으로 입장 장판(스텔스록/압정)만 제외한 사본을 반환합니다."""
+        return FieldInput(
+            weather=self.weather,
+            terrain=self.terrain,
+            is_gravity=self.is_gravity,
+            is_trick_room=self.is_trick_room,
+            is_reflect=self.is_reflect,
+            is_light_screen=self.is_light_screen,
+            is_aurora_veil=self.is_aurora_veil,
+            enemy_tailwind=self.enemy_tailwind,
+            is_stealth_rock=False,
+            spikes=0,
+            ally_reflect=self.ally_reflect,
+            ally_light_screen=self.ally_light_screen,
+            ally_aurora_veil=self.ally_aurora_veil,
+            ally_tailwind=self.ally_tailwind,
+            ally_stealth_rock=False,
+            ally_spikes=0,
+        )
 
 
 @dataclass
@@ -134,6 +207,7 @@ class CalcRequest:
     move: str
     field: Optional[FieldInput] = None
     gen: int = 0
+    is_crit: bool = False
 
     def to_dict(self) -> dict:
         d = {
@@ -143,7 +217,11 @@ class CalcRequest:
             "gen": self.gen,
         }
         if self.field:
-            d["field"] = self.field.to_dict()
+            field_dict = self.field.to_dict()
+            if field_dict:
+                d["field"] = field_dict
+        if self.is_crit:
+            d["moveOptions"] = {"isCrit": True}
         return d
 
 
@@ -158,10 +236,13 @@ class CalcResult:
     move_category: str = ""  # 'Physical', 'Special', 'Status'
     move_bp: int = 0
     move_type: str = ""
+    move_priority: int = 0
     attacker_species: str = ""
+    attacker_ability: str = ""
     attacker_stats: dict = field(default_factory=dict)
     attacker_raw_stats: dict = field(default_factory=dict)
     defender_species: str = ""
+    defender_ability: str = ""
     defender_stats: dict = field(default_factory=dict)
     defender_raw_stats: dict = field(default_factory=dict)
     error: str = ""
@@ -184,10 +265,13 @@ class CalcResult:
             move_category=m.get("category", ""),
             move_bp=m.get("bp", 0),
             move_type=m.get("type", ""),
+            move_priority=int(m.get("priority", 0)),
             attacker_species=atk_meta.get("species", ""),
+            attacker_ability=atk_meta.get("ability", ""),
             attacker_stats=atk_meta.get("stats", {}),
             attacker_raw_stats=atk_meta.get("rawStats", {}),
             defender_species=dfn_meta.get("species", ""),
+            defender_ability=dfn_meta.get("ability", ""),
             defender_stats=dfn_meta.get("stats", {}),
             defender_raw_stats=dfn_meta.get("rawStats", {}),
         )

@@ -69,7 +69,7 @@ def _resolve_battle_screenshots(custom_path: Optional[Path] = None) -> List[Path
     raise FileNotFoundError(f"{SCREENSHOTS_DIR} 내에 테스트할 배틀 화면 스크린샷이 없습니다.")
 
 
-def test_battle_frame(
+def _verify_battle_frame(
     screenshot_path: Path,
     cropper: Optional[ROICropper] = None,
     matcher: Optional[IconMatcher] = None,
@@ -154,7 +154,7 @@ def test_step3_2_battle_vision(custom_path: Optional[Path] = None):
     shared_ocr = BattleOCR()
 
     for sc_path in targets:
-        test_battle_frame(
+        _verify_battle_frame(
             sc_path,
             cropper=shared_cropper,
             matcher=shared_matcher,
