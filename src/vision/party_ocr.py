@@ -244,15 +244,19 @@ class PartyParser:
     def parse_moves_and_items(self, image: np.ndarray) -> Dict[int, Dict[str, Any]]:
         """
         team_moves_items.png에서 6개 슬롯의 포켓몬, 특성, 도구, 4개 기술을
-        순수 OCR 및 자모 알고리즘 매칭만으로 파싱합니다. (하드코딩 없음)
+        순수 OCR(단일 배치 추론) 및 자모 알고리즘 매칭만으로 파싱합니다. (하드코딩 없음)
         """
         image = _normalize_party_image(image)
         rows_y = [350, 640, 930]
-        parsed_slots: Dict[int, Dict[str, Any]] = {}
+        move_offsets = [(40, 95), (100, 155), (160, 215), (220, 275)]
+
+        all_crops: List[np.ndarray] = []
+        slot_order: List[int] = []
 
         for row_idx, base_y in enumerate(rows_y):
             for col_idx in [0, 1]:
                 slot_idx = row_idx * 2 + col_idx + 1
+                slot_order.append(slot_idx)
                 is_left = (col_idx == 0)
 
                 # 아이콘 영역을 배제한 순수 텍스트 영역 좌표
@@ -260,48 +264,58 @@ class PartyParser:
                 ix1, ix2 = (640, 890) if is_left else (1725, 2050)
                 mx1, mx2 = (1190, 1420) if is_left else (2270, 2520)
 
-                # 1. 포켓몬명
-                sp_crop = image[base_y + 40 : base_y + 95, sx1:sx2]
-                sp_raw = self._recognize_crop(sp_crop)
-                sp_ko, sp_en = self.fuzzy_match(sp_raw, "species", cutoff=0.5)
-
-                # 2. 특성
-                ab_crop = image[base_y + 105 : base_y + 155, sx1:sx2]
-                ab_raw = self._recognize_crop(ab_crop)
-                ab_ko, ab_en = self.fuzzy_match(ab_raw, "abilities", cutoff=0.5)
-
-                # 3. 지닌물건
-                it_crop = image[base_y + 170 : base_y + 225, ix1:ix2]
-                it_raw = self._recognize_crop(it_crop)
-                it_ko, it_en = self.fuzzy_match(it_raw, "items", cutoff=0.5)
-
-                # 4. 기술 4개 (move 1 ~ move 4)
-                move_offsets = [(40, 95), (100, 155), (160, 215), (220, 275)]
-                moves_ko = []
-                moves_en = []
-
+                all_crops.append(image[base_y + 40 : base_y + 95, sx1:sx2])
+                all_crops.append(image[base_y + 105 : base_y + 155, sx1:sx2])
+                all_crops.append(image[base_y + 170 : base_y + 225, ix1:ix2])
                 for my1, my2 in move_offsets:
-                    m_crop = image[base_y + my1 : base_y + my2, mx1:mx2]
-                    m_raw = self._recognize_crop(m_crop)
-                    m_ko, m_en = self.fuzzy_match(m_raw, "moves", cutoff=0.5)
-                    moves_ko.append(m_ko)
-                    moves_en.append(m_en)
+                    all_crops.append(image[base_y + my1 : base_y + my2, mx1:mx2])
 
-                parsed_slots[slot_idx] = {
-                    "species_ko": sp_ko,
-                    "species_en": sp_en,
-                    "ability_ko": ab_ko,
-                    "ability_en": ab_en,
-                    "item_ko": it_ko,
-                    "item_en": it_en,
-                    "moves_ko": moves_ko,
-                    "moves_en": moves_en,
-                    "raw_data": {
-                        "species": sp_raw,
-                        "ability": ab_raw,
-                        "item": it_raw,
-                    },
-                }
+        raw_texts: List[str] = []
+        try:
+            rec_res, _ = self.ocr.text_recognizer(all_crops)
+            if rec_res and len(rec_res) == len(all_crops):
+                raw_texts = [item[0].strip() if item and item[0] else "" for item in rec_res]
+        except Exception:
+            raw_texts = []
+
+        if len(raw_texts) != len(all_crops):
+            raw_texts = [self._recognize_crop(crop) for crop in all_crops]
+
+        parsed_slots: Dict[int, Dict[str, Any]] = {}
+        fields_per_slot = 7  # species, ability, item, move1..move4
+        for s_pos, slot_idx in enumerate(slot_order):
+            base = s_pos * fields_per_slot
+            sp_raw = raw_texts[base]
+            ab_raw = raw_texts[base + 1]
+            it_raw = raw_texts[base + 2]
+            move_raws = raw_texts[base + 3 : base + 7]
+
+            sp_ko, sp_en = self.fuzzy_match(sp_raw, "species", cutoff=0.5)
+            ab_ko, ab_en = self.fuzzy_match(ab_raw, "abilities", cutoff=0.5)
+            it_ko, it_en = self.fuzzy_match(it_raw, "items", cutoff=0.5)
+
+            moves_ko = []
+            moves_en = []
+            for m_raw in move_raws:
+                m_ko, m_en = self.fuzzy_match(m_raw, "moves", cutoff=0.5)
+                moves_ko.append(m_ko)
+                moves_en.append(m_en)
+
+            parsed_slots[slot_idx] = {
+                "species_ko": sp_ko,
+                "species_en": sp_en,
+                "ability_ko": ab_ko,
+                "ability_en": ab_en,
+                "item_ko": it_ko,
+                "item_en": it_en,
+                "moves_ko": moves_ko,
+                "moves_en": moves_en,
+                "raw_data": {
+                    "species": sp_raw,
+                    "ability": ab_raw,
+                    "item": it_raw,
+                },
+            }
 
         return parsed_slots
 

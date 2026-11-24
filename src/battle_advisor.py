@@ -30,7 +30,7 @@ MY_TEAM_PATH = DATA_DIR / "my_team.json"
 # 선공기(우선도 > 0) 및 후공기(우선도 < 0) 목록 — 순수 스피드 역추론 시 우선도 차이 배제용
 _HIGH_PRIORITY_MOVES: Set[str] = {
     "전광석화", "신속", "불릿펀치", "마하펀치", "아쿠아제트", "얼음뭉치",
-    "야습", "기습", "속이기", "진공파", "질풍날개", "페인트", "전광석화",
+    "야습", "기습", "속이기", "진공파", "페인트",
     "방어", "판별", "니들가드", "블로킹", "토치카", "버티기", "퍼스트가드",
     "도우미", "날따름", "분노가루",
 }
@@ -255,6 +255,10 @@ class PokemonBattleMemory:
     # 내구 역추론 결과
     inferred_bulk_label: str = ""
     inferred_bulk_candidates: Optional[Set[str]] = None
+    inferred_phys_bulk_candidates: Optional[Set[str]] = None
+    inferred_spec_bulk_candidates: Optional[Set[str]] = None
+    inferred_phys_bulk_desc: str = ""
+    inferred_spec_bulk_desc: str = ""
     inferred_defender_evs: Optional[StatSpread] = None
     inferred_defender_nature: Optional[str] = None
     bulk_inference_note: str = ""
@@ -452,6 +456,52 @@ class BattleStateTracker:
 
         return None
 
+    def _check_focus_sash_trigger(
+        self,
+        ally_mem: PokemonBattleMemory,
+        enemy_mem: PokemonBattleMemory,
+        ally_cur_hp: int,
+        ally_max_hp: int,
+        enemy_hp_percent: int,
+    ) -> List[str]:
+        """양측의 만피(100%) ➔ HP 1(1%) 생존 여부 및 기존 도구 충돌을 확인해 기합의띠 발동·소모를 판정합니다."""
+        warnings: List[str] = []
+
+        # 1. 아군 기합의띠 발동 감지 (다른 도구 장착 시 오탐 방지, 만피 100% 기준)
+        ally_has_other_item = bool(ally_mem.item_ko) and ally_mem.item_ko != "기합의띠"
+        if (
+            not ally_has_other_item
+            and ally_max_hp > 0
+            and ally_mem.last_hp == ally_max_hp
+            and ally_cur_hp == 1
+            and ally_mem.item_status != "소모됨 ❌"
+        ):
+            ally_mem.item_ko = "기합의띠"
+            ally_mem.item_en = "Focus Sash"
+            ally_mem.item_status = "소모됨 ❌"
+            warnings.append(f"🛡️ [도구 발동] 아군 {ally_mem.species_ko} 기합의띠로 1 생존! (도구 소모됨)")
+
+        # 2. 상대 기합의띠 발동 감지 (타 도구 확정 시 덮어쓰기 방지, 만피 100% 기준)
+        enemy_has_other_item = (
+            enemy_mem.item_status == "확정 🔥"
+            and bool(enemy_mem.item_ko)
+            and enemy_mem.item_ko != "기합의띠"
+        )
+        if (
+            not enemy_has_other_item
+            and enemy_mem.last_hp_percent == 100
+            and enemy_hp_percent == 1
+            and enemy_mem.item_status != "소모됨 ❌"
+        ):
+            enemy_mem.item_ko = "기합의띠"
+            enemy_mem.item_en = "Focus Sash"
+            enemy_mem.item_status = "소모됨 ❌"
+            enemy_mem.scarf_possible = False
+            enemy_mem.suspected_scarf = False
+            warnings.append(f"⚠️ [도구 발동] 상대 {enemy_mem.species_ko} 기합의띠 발동 확인! (도구 소모됨)")
+
+        return warnings
+
     def on_active_event(
         self,
         ally_species_ko: str,
@@ -461,28 +511,19 @@ class BattleStateTracker:
         enemy_hp_percent: int,
     ) -> List[str]:
         """BATTLE_ACTIVE(교전/기절) 발생 시 실시간 체력 변화 기반 도구 소모 추론"""
-        warnings = []
         clean_a = self.adapter.normalize_base_species_ko(ally_species_ko)
         clean_e = self.adapter.normalize_base_species_ko(enemy_species_ko)
 
         a_mem = self.get_or_create_memory(clean_a, is_ally=True)
         e_mem = self.get_or_create_memory(clean_e, is_ally=False)
 
-        # 1. 아군 기합의띠 발동 감지: 이전 만피 상태에서 HP 1(또는 1 이하)로 생존
-        if a_mem.last_hp is not None and a_mem.last_hp >= int(ally_max_hp * 0.9):
-            if ally_cur_hp == 1 and a_mem.item_status != "소모됨 ❌":
-                a_mem.item_ko = "기합의띠"
-                a_mem.item_en = "Focus Sash"
-                a_mem.item_status = "소모됨 ❌"
-                warnings.append(f"🛡️ [도구 발동] 아군 {clean_a} 기합의띠로 1 생존! (도구 소모됨)")
-
-        # 2. 상대 기합의띠 발동 감지: 이전 100%에서 HP 1%로 생존
-        if e_mem.last_hp_percent is not None and e_mem.last_hp_percent >= 90:
-            if enemy_hp_percent == 1 and e_mem.item_status != "소모됨 ❌":
-                e_mem.item_ko = "기합의띠"
-                e_mem.item_en = "Focus Sash"
-                e_mem.item_status = "소모됨 ❌"
-                warnings.append(f"⚠️ [도구 발동] 상대 {clean_e} 기합의띠 발동 확인! (도구 소모됨)")
+        warnings = self._check_focus_sash_trigger(
+            ally_mem=a_mem,
+            enemy_mem=e_mem,
+            ally_cur_hp=ally_cur_hp,
+            ally_max_hp=ally_max_hp,
+            enemy_hp_percent=enemy_hp_percent,
+        )
 
         a_mem.last_hp = ally_cur_hp
         e_mem.last_hp_percent = enemy_hp_percent
@@ -581,31 +622,29 @@ class BattleStateTracker:
                             f"☀️ [필드 변화] 상대 {enemy_species_ko} 특성 '{enemy_mem.ability_ko}'으로 날씨 {w_label} 발동!"
                         )
 
-        # 4. 상대 특성 '가속(Speed Boost)' 시계열 랭크업 추적
+        # 4. 상대 특성 '가속(Speed Boost)' 시계열 랭크업 추적 (새 턴 진입 시에만 +1 증분 누적)
         enemy_ability = enemy_mem.ability_ko or (enemy_sample.get("ability", "") if enemy_sample else "")
         if enemy_ability == "가속" or clean_e == "번치코":
             enemy_mem.ability_ko = "가속"
             enemy_mem.ability_en = "Speed Boost"
             if enemy_mem.turns_on_field == 0:
-                enemy_mem.boosts.spe = 0
                 enemy_mem.ability_status = "대기"
             else:
-                # 턴 종료마다 스피드 +1랭크 누적 (최대 6랭크)
-                enemy_mem.boosts.spe = min(6, enemy_mem.turns_on_field)
-                enemy_mem.ability_status = f"발동 (+{enemy_mem.boosts.spe}랭크 ⚡)"
+                if is_new_turn:
+                    enemy_mem.boosts.spe = min(6, enemy_mem.boosts.spe + 1)
+                boost_cnt = min(6, enemy_mem.turns_on_field)
+                enemy_mem.ability_status = f"발동 (+{boost_cnt}랭크 ⚡)"
 
         # 5. 기합의띠 발동/소모 확인
-        if enemy_mem.last_hp_percent is not None and enemy_mem.last_hp_percent >= 90:
-            if enemy_hp_percent == 1 and enemy_mem.item_status != "소모됨 ❌":
-                enemy_mem.item_ko = "기합의띠"
-                enemy_mem.item_en = "Focus Sash"
-                enemy_mem.item_status = "소모됨 ❌"
-                warnings.append(f"⚠️ [도구 발동] 상대 {clean_e} 기합의띠 발동 확인! (도구 소모됨)")
-
-        if ally_mem.last_hp is not None and ally_mem.last_hp >= int(ally_max_hp * 0.8):
-            if ally_cur_hp == 1 and ally_mem.item_status != "소모됨 ❌":
-                ally_mem.item_status = "소모됨 ❌"
-                warnings.append(f"🛡️ [도구 발동] 아군 {clean_a} 기합의띠로 1 생존! (도구 소모됨)")
+        warnings.extend(
+            self._check_focus_sash_trigger(
+                ally_mem=ally_mem,
+                enemy_mem=enemy_mem,
+                ally_cur_hp=ally_cur_hp,
+                ally_max_hp=ally_max_hp,
+                enemy_hp_percent=enemy_hp_percent,
+            )
+        )
 
         enemy_mem.last_hp_percent = enemy_hp_percent
         ally_mem.last_hp = ally_cur_hp
@@ -960,7 +999,8 @@ class BattleAdvisor:
         if not probe_res.ok or probe_res.move_category == "Status":
             return None
 
-        presets = _PHYSICAL_BULK_PRESETS if probe_res.move_category == "Physical" else _SPECIAL_BULK_PRESETS
+        is_physical = (probe_res.move_category == "Physical")
+        presets = _PHYSICAL_BULK_PRESETS if is_physical else _SPECIAL_BULK_PRESETS
 
         matched: List[Tuple[str, str, StatSpread]] = []
         tol = 2.5  # 인게임 퍼센트 내림/반올림 및 난수 여유 오차
@@ -1000,33 +1040,96 @@ class BattleAdvisor:
             if (min_pct - tol) <= float(damage_pct) <= (max_pct + tol):
                 matched.append((label, nat_ko, evs))
 
-        if not matched or len(matched) == len(presets):
+        if not matched:
             return None
 
-        # 기존 역추론 후보가 있으면 교집합으로만 좁히기 (불확실한 관측으로 범위가 다시 넓어지지 않게 방지)
-        if enemy_mem.inferred_bulk_candidates is not None:
-            narrowed = [m for m in matched if m[0] in enemy_mem.inferred_bulk_candidates]
+        # 반대쪽 축(물리 <-> 특수)에서 이미 HP가 좁혀진 경우 HP 접두사(H2 vs H32) 공유 필터링
+        other_cands = (
+            enemy_mem.inferred_spec_bulk_candidates
+            if is_physical
+            else enemy_mem.inferred_phys_bulk_candidates
+        )
+        if other_cands:
+            other_hp_tags = {lbl.split(" ")[0] for lbl in other_cands}
+            hp_filtered = [m for m in matched if m[0].split(" ")[0] in other_hp_tags]
+            if hp_filtered:
+                matched = hp_filtered
+
+        # 같은 축 기존 후보와 교집합으로만 좁히기 (불확실한 관측으로 범위가 다시 넓어지지 않게 방지)
+        cur_axis_cands = (
+            enemy_mem.inferred_phys_bulk_candidates
+            if is_physical
+            else enemy_mem.inferred_spec_bulk_candidates
+        )
+        if cur_axis_cands is None:
+            if len(matched) == len(presets):
+                return None
+        else:
+            narrowed = [m for m in matched if m[0] in cur_axis_cands]
             if not narrowed:
                 return None
-            if len(narrowed) >= len(enemy_mem.inferred_bulk_candidates):
+            if len(narrowed) >= len(cur_axis_cands):
                 # 이미 같거나 더 정밀한 범위가 확정되어 있으므로 덮어쓰기/중복 경고 생략
                 return None
             matched = narrowed
 
-        enemy_mem.inferred_bulk_candidates = {m[0] for m in matched}
+        new_axis_set = {m[0] for m in matched}
+        cur_hp_tags = {m[0].split(" ")[0] for m in matched}
 
-        # 일치하는 프리셋 범위 요약 및 보수적 대표 스펙 적용 (다음 턴 결정력 과대평가 방지)
+        # 일치하는 프리셋 범위 요약
         short_names = [m[0].split(" ")[0] + " " + m[0].split(" ")[1] for m in matched]
         range_str = " ~ ".join([short_names[0], short_names[-1]]) if len(short_names) > 1 else short_names[0]
         hits_tag = f" {hit_count}타" if hit_count > 0 else ""
-        bulk_desc = f"{range_str} ({move_ko}{hits_tag} {damage_pct}% 피해)"
+        axis_desc = f"{range_str} ({move_ko}{hits_tag} {damage_pct}% 피해)"
 
-        # 대표 내구 스펙은 생존 후보 중 첫 번째 적용
-        rep_label, rep_nat, rep_evs = matched[0]
+        if is_physical:
+            enemy_mem.inferred_phys_bulk_candidates = new_axis_set
+            enemy_mem.inferred_phys_bulk_desc = axis_desc
+            if enemy_mem.inferred_spec_bulk_candidates:
+                synced = {lbl for lbl in enemy_mem.inferred_spec_bulk_candidates if lbl.split(" ")[0] in cur_hp_tags}
+                if synced:
+                    enemy_mem.inferred_spec_bulk_candidates = synced
+        else:
+            enemy_mem.inferred_spec_bulk_candidates = new_axis_set
+            enemy_mem.inferred_spec_bulk_desc = axis_desc
+            if enemy_mem.inferred_phys_bulk_candidates:
+                synced = {lbl for lbl in enemy_mem.inferred_phys_bulk_candidates if lbl.split(" ")[0] in cur_hp_tags}
+                if synced:
+                    enemy_mem.inferred_phys_bulk_candidates = synced
+
+        phys_cands = enemy_mem.inferred_phys_bulk_candidates
+        spec_cands = enemy_mem.inferred_spec_bulk_candidates
+        enemy_mem.inferred_bulk_candidates = (phys_cands or set()) | (spec_cands or set())
+
+        if enemy_mem.inferred_phys_bulk_desc and enemy_mem.inferred_spec_bulk_desc:
+            bulk_desc = f"{enemy_mem.inferred_phys_bulk_desc} / {enemy_mem.inferred_spec_bulk_desc}"
+        else:
+            bulk_desc = axis_desc
+
+        # 최종 대표 내구 스펙 합성 (양쪽 축이 모두 있으면 HP/B/D 병합, 한쪽만 있으면 해당 축 대표 프리셋)
+        if phys_cands and spec_cands:
+            p_rep = next((p for p in _PHYSICAL_BULK_PRESETS if p[0] in phys_cands), matched[0])
+            s_rep = next((p for p in _SPECIAL_BULK_PRESETS if p[0] in spec_cands), matched[0])
+            p_lbl, p_nat, p_evs = p_rep
+            s_lbl, s_nat, s_evs = s_rep
+            hp_val = max(p_evs.hp, s_evs.hp)
+            def_val = min(p_evs.def_, max(0, 66 - hp_val))
+            spd_val = min(s_evs.spd, max(0, 66 - hp_val - def_val))
+            rem_atk = max(0, 66 - (hp_val + def_val + spd_val))
+            rep_evs = StatSpread(hp=hp_val, atk=rem_atk, def_=def_val, spa=0, spd=spd_val, spe=0)
+            if "B32+" in p_lbl:
+                rep_nat = p_nat
+            elif "D32+" in s_lbl:
+                rep_nat = s_nat
+            else:
+                rep_nat = matched[0][1]
+        else:
+            _, rep_nat, rep_evs = matched[0]
+
         enemy_mem.inferred_bulk_label = bulk_desc
         enemy_mem.inferred_defender_nature = rep_nat
         enemy_mem.inferred_defender_evs = rep_evs
-        enemy_mem.bulk_inference_note = f"🛡️ [내구 역산] 상대 {enemy_species_ko}: {bulk_desc}"
+        enemy_mem.bulk_inference_note = f"🛡️ [내구 역산] 상대 {enemy_species_ko}: {axis_desc}"
         return enemy_mem.bulk_inference_note
 
     def set_field(self, **kwargs: Any) -> FieldInput:
@@ -1100,6 +1203,10 @@ class BattleAdvisor:
             if bulk_preset == "":
                 mem.inferred_bulk_label = ""
                 mem.inferred_bulk_candidates = None
+                mem.inferred_phys_bulk_candidates = None
+                mem.inferred_spec_bulk_candidates = None
+                mem.inferred_phys_bulk_desc = ""
+                mem.inferred_spec_bulk_desc = ""
                 mem.inferred_defender_nature = None
                 mem.inferred_defender_evs = None
                 mem.bulk_inference_note = ""
@@ -1110,6 +1217,16 @@ class BattleAdvisor:
                 label, nat_ko, evs = _BULK_OVERRIDE_PRESETS[key]
                 mem.inferred_bulk_label = f"{key} (수동 지정)"
                 mem.inferred_bulk_candidates = {label}
+                if " B" in key:
+                    mem.inferred_phys_bulk_candidates = {label}
+                    mem.inferred_spec_bulk_candidates = None
+                    mem.inferred_phys_bulk_desc = mem.inferred_bulk_label
+                    mem.inferred_spec_bulk_desc = ""
+                else:
+                    mem.inferred_phys_bulk_candidates = None
+                    mem.inferred_spec_bulk_candidates = {label}
+                    mem.inferred_phys_bulk_desc = ""
+                    mem.inferred_spec_bulk_desc = mem.inferred_bulk_label
                 mem.inferred_defender_nature = nat_ko
                 mem.inferred_defender_evs = evs
                 mem.bulk_inference_note = f"🛡️ [내구 수동 지정] 상대 {mem.species_ko}: {key}"
@@ -1124,8 +1241,13 @@ class BattleAdvisor:
         """GUI 및 외부 소비자용 JSON 직렬화 가능한 배틀 상태 스냅샷을 반환합니다."""
         def _serialize_mem(m: PokemonBattleMemory) -> dict:
             d = asdict(m)
-            if m.inferred_bulk_candidates is not None:
-                d["inferred_bulk_candidates"] = sorted(m.inferred_bulk_candidates)
+            for set_key in (
+                "inferred_bulk_candidates",
+                "inferred_phys_bulk_candidates",
+                "inferred_spec_bulk_candidates",
+            ):
+                if d.get(set_key) is not None:
+                    d[set_key] = sorted(d[set_key])
             return d
 
         return {
@@ -1420,7 +1542,9 @@ class BattleAdvisor:
             if not res.ok:
                 continue
 
-            self._move_priority_cache[m_ko] = res.move_priority
+            self._move_priority_cache[m_ko] = self.tracker.get_move_priority(
+                m_ko, calc_priority=res.move_priority
+            )
 
             if res.move_category == "Status":
                 ally_status_moves.append(m_ko)
@@ -1468,7 +1592,9 @@ class BattleAdvisor:
                 if not d_res.ok:
                     continue
 
-                self._move_priority_cache[em_ko] = d_res.move_priority
+                self._move_priority_cache[em_ko] = self.tracker.get_move_priority(
+                    em_ko, calc_priority=d_res.move_priority
+                )
 
                 if d_res.move_category == "Status":
                     enemy_status_moves.append(em_ko)

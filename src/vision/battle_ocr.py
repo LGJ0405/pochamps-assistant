@@ -479,8 +479,14 @@ class BattleSubtitleOCR:
         """'상대' 접두사 및 양측 종족명을 교차 확인해 아군/상대 여부를 결정합니다."""
         if is_enemy_prefix:
             return False
-        clean_a = re.sub(r"^메가(?!니움)", "", ally_species_ko)
-        clean_e = re.sub(r"^메가(?!니움)", "", enemy_species_ko)
+
+        def _strip_mega(name: str) -> str:
+            if name.startswith("메가") and name != "메가니움":
+                return re.sub(r"[XYZ]$", "", name[2:])
+            return name
+
+        clean_a = _strip_mega(ally_species_ko)
+        clean_e = _strip_mega(enemy_species_ko)
         if clean_a and clean_e and clean_a != clean_e:
             if clean_e in actor_ko and clean_a not in actor_ko:
                 return False

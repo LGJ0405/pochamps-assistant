@@ -515,6 +515,235 @@ def test_stealth_rock_subtitle_and_active_ko_calc():
         advisor.close()
 
 
+def test_move_priority_cache_preserves_low_priority():
+    """드래곤테일 등 후공기가 evaluate_turn 캐싱 후에도 우선도 -1을 유지하는지 검증"""
+    print("\n============================================================")
+    print(" [검증 7] 후공기 우선도 캐시 오염 방지 검증")
+    print("============================================================")
+
+    advisor = BattleAdvisor()
+    advisor.reset_session()
+    try:
+        advisor.set_enemy_override("한카리아스", add_move_ko="드래곤테일")
+        brief = advisor.evaluate_turn(
+            ally_species_ko="마스카나",
+            enemy_species_ko="한카리아스",
+            ally_cur_hp=151,
+            ally_max_hp=151,
+            enemy_hp_percent=100,
+            turn_index=1,
+            timestamp_sec=10.0,
+        )
+        assert any(m.move_ko == "드래곤테일" for m in brief.defense_moves)
+        assert advisor.get_move_priority("드래곤테일") == -1, (
+            f"드래곤테일 우선도가 0으로 오염됨: {advisor.get_move_priority('드래곤테일')}"
+        )
+        assert advisor.get_move_priority("불릿펀치") > 0
+        assert advisor.get_move_priority("지진") == 0
+        assert advisor.get_move_priority("질풍날개") == 0
+        print("\n✅ 후공기 우선도 캐시 오염 방지 검증 통과!")
+    finally:
+        advisor.close()
+
+
+def test_focus_sash_strict_conditions():
+    """기합의띠 비보유 포켓몬, 비만피 생존, 메가스톤 확정 상대에 대한 오탐 방지 검증"""
+    print("\n============================================================")
+    print(" [검증 8] 기합의띠 발동·소모 엄격 판정 검증")
+    print("============================================================")
+
+    advisor = BattleAdvisor()
+    advisor.reset_session()
+    try:
+        # 1. 아군 아머까오(울퉁불퉁멧) 만피 205 -> HP 1 생존 시 도구 덮어쓰기/소모 금지
+        advisor.evaluate_turn(
+            ally_species_ko="아머까오",
+            enemy_species_ko="메가갸라도스",
+            ally_cur_hp=205,
+            ally_max_hp=205,
+            enemy_hp_percent=100,
+            turn_index=1,
+            is_enemy_mega=True,
+        )
+        w_non_sash = advisor.tracker.on_active_event(
+            ally_species_ko="아머까오",
+            enemy_species_ko="메가갸라도스",
+            ally_cur_hp=1,
+            ally_max_hp=205,
+            enemy_hp_percent=1,
+        )
+        corv_mem = advisor.tracker.get_or_create_memory("아머까오", is_ally=True)
+        gyar_mem = advisor.tracker.get_or_create_memory("갸라도스", is_ally=False)
+        assert len(w_non_sash) == 0, f"오탐 경고가 발생함: {w_non_sash}"
+        assert corv_mem.item_ko == "울퉁불퉁멧"
+        assert corv_mem.item_status != "소모됨 ❌"
+        assert gyar_mem.item_ko == "갸라도스나이트"
+        assert gyar_mem.item_status == "확정 🔥"
+
+        # 2. 아군 한카리아스(기합의띠) 비만피(180/185) -> HP 1 생존 시 소모 처리 안 됨
+        advisor.evaluate_turn(
+            ally_species_ko="한카리아스",
+            enemy_species_ko="밀로틱",
+            ally_cur_hp=180,
+            ally_max_hp=185,
+            enemy_hp_percent=100,
+            turn_index=2,
+        )
+        w_chip = advisor.tracker.on_active_event(
+            ally_species_ko="한카리아스",
+            enemy_species_ko="밀로틱",
+            ally_cur_hp=1,
+            ally_max_hp=185,
+            enemy_hp_percent=1,
+        )
+        chomp_mem = advisor.tracker.get_or_create_memory("한카리아스", is_ally=True)
+        milotic_mem = advisor.tracker.get_or_create_memory("밀로틱", is_ally=False)
+        assert chomp_mem.item_status != "소모됨 ❌", "비만피 생존인데 기합의띠 소모로 오판됨"
+        # 미확정 상대 밀로틱은 100% -> 1% 생존이므로 기합의띠 소모 및 스카프 배제 확정
+        assert milotic_mem.item_ko == "기합의띠"
+        assert milotic_mem.item_status == "소모됨 ❌"
+        assert milotic_mem.scarf_possible is False
+        assert any("기합의띠" in w for w in w_chip)
+
+        # 3. 아군 한카리아스 만피(185/185) -> HP 1 생존 시 정상 소모 처리
+        advisor.tracker.on_active_event(
+            ally_species_ko="한카리아스",
+            enemy_species_ko="한카리아스",
+            ally_cur_hp=185,
+            ally_max_hp=185,
+            enemy_hp_percent=100,
+        )
+        w_full = advisor.tracker.on_active_event(
+            ally_species_ko="한카리아스",
+            enemy_species_ko="한카리아스",
+            ally_cur_hp=1,
+            ally_max_hp=185,
+            enemy_hp_percent=50,
+        )
+        assert chomp_mem.item_status == "소모됨 ❌"
+        assert any("기합의띠" in w for w in w_full)
+
+        print("\n✅ 기합의띠 발동·소모 엄격 판정 검증 통과!")
+    finally:
+        advisor.close()
+
+
+def test_speed_boost_incremental_and_manual_preserve():
+    """가속 랭크다운 상쇄(+1 증분 누적) 및 같은 턴 수동 보정 보존 검증"""
+    print("\n============================================================")
+    print(" [검증 9] 가속 증분 누적 및 수동 랭크 보정 보존 검증")
+    print("============================================================")
+
+    advisor = BattleAdvisor()
+    advisor.reset_session()
+    try:
+        advisor.evaluate_turn(
+            ally_species_ko="한카리아스",
+            enemy_species_ko="번치코",
+            ally_cur_hp=185,
+            ally_max_hp=185,
+            enemy_hp_percent=100,
+            turn_index=1,
+        )
+        # 1턴 중 암석봉인으로 상대 번치코 스피드 -1랭크
+        advisor.tracker.apply_stat_change("번치코", is_ally=False, stat_key="spe", delta=-1, turn_index=1)
+        blaz_mem = advisor.tracker.get_or_create_memory("번치코", is_ally=False)
+        assert blaz_mem.boosts.spe == -1
+
+        # 2턴 진입 시 가속 +1 누적 -> -1 + 1 = 0랭크로 상쇄되어야 함
+        b2 = advisor.evaluate_turn(
+            ally_species_ko="한카리아스",
+            enemy_species_ko="번치코",
+            ally_cur_hp=185,
+            ally_max_hp=185,
+            enemy_hp_percent=80,
+            turn_index=2,
+        )
+        assert blaz_mem.boosts.spe == 0, f"가속 +1 상쇄 실패: {blaz_mem.boosts.spe}"
+        assert b2.enemy_speed == 145
+
+        # 같은 2턴에 GUI에서 수동으로 +3랭크 보정 후 재평가해도 덮어써지지 않아야 함
+        advisor.set_pokemon_boosts("번치코", is_ally=False, spe=3)
+        b2_re = advisor.evaluate_turn(
+            ally_species_ko="한카리아스",
+            enemy_species_ko="번치코",
+            ally_cur_hp=185,
+            ally_max_hp=185,
+            enemy_hp_percent=80,
+            turn_index=2,
+        )
+        assert blaz_mem.boosts.spe == 3, f"수동 보정 랭크가 덮어써짐: {blaz_mem.boosts.spe}"
+        assert b2_re.enemy_speed > 300
+        print("\n✅ 가속 증분 누적 및 수동 랭크 보정 보존 검증 통과!")
+    finally:
+        advisor.close()
+
+
+def test_mixed_physical_and_special_bulk_inference():
+    """물리 + 특수 혼합 공격 시 내구 후보 축 분리 및 HP 축 공유 병합 검증"""
+    print("\n============================================================")
+    print(" [검증 10] 물리·특수 내구 역산 분리 및 HP 축 공유 검증")
+    print("============================================================")
+
+    advisor = BattleAdvisor()
+    advisor.reset_session()
+    try:
+        # 1. 한카리아스 스케일샷 2타 40% 피해 -> 물리 H32 B32 ~ H32 B32+
+        note_phys = advisor.infer_enemy_bulk(
+            ally_species_ko="한카리아스",
+            enemy_species_ko="한카리아스",
+            move_ko="스케일샷",
+            damage_pct=40,
+            hit_count=2,
+        )
+        assert note_phys is not None
+        mem = advisor.tracker.get_or_create_memory("한카리아스", is_ally=False)
+        assert mem.inferred_phys_bulk_candidates is not None
+        assert all(lbl.startswith("H32") for lbl in mem.inferred_phys_bulk_candidates)
+
+        # 2. 팬텀 섀도볼 25% 피해 -> 특수 H32 D32 ~ H32 D32+ (H2 D0 자동 배제 및 B32/D32 병합)
+        note_spec = advisor.infer_enemy_bulk(
+            ally_species_ko="팬텀",
+            enemy_species_ko="한카리아스",
+            move_ko="섀도볼",
+            damage_pct=25,
+        )
+        assert note_spec is not None
+        assert mem.inferred_spec_bulk_candidates is not None
+        assert all(lbl.startswith("H32") for lbl in mem.inferred_spec_bulk_candidates)
+        assert mem.inferred_defender_evs is not None
+        assert mem.inferred_defender_evs.hp == 32
+        assert mem.inferred_defender_evs.def_ == 32
+        assert mem.inferred_defender_evs.spd == 2
+        assert (
+            mem.inferred_defender_evs.hp
+            + mem.inferred_defender_evs.def_
+            + mem.inferred_defender_evs.spd
+        ) == 66
+
+        snap = advisor.get_battle_snapshot()
+        snap_json = json.dumps(snap, ensure_ascii=False)
+        assert "inferred_phys_bulk_candidates" in snap_json
+        assert "inferred_spec_bulk_candidates" in snap_json
+        print("\n✅ 물리·특수 내구 역산 분리 및 HP 축 공유 검증 통과!")
+    finally:
+        advisor.close()
+
+
+def test_subtitle_resolve_mega_xyz_and_porygon_z():
+    """다중 메가(X/Y/Z) 및 폴리곤Z/메가니움 자막 아군·상대 판별 검증"""
+    print("\n============================================================")
+    print(" [검증 11] 다중 메가·폴리곤Z·메가니움 자막 아군/상대 판별 검증")
+    print("============================================================")
+
+    assert BattleSubtitleOCR._resolve_is_ally(False, "리자몽의 화염방사!", "마스카나", "메가리자몽Y") is False
+    assert BattleSubtitleOCR._resolve_is_ally(False, "한카리아스의 지진!", "마스카나", "메가한카리아스Z") is False
+    assert BattleSubtitleOCR._resolve_is_ally(False, "폴리곤Z의 트라이어택!", "마스카나", "폴리곤Z") is False
+    assert BattleSubtitleOCR._resolve_is_ally(False, "메가니움의 기가드레인!", "마스카나", "메가니움") is False
+    assert BattleSubtitleOCR._resolve_is_ally(False, "마스카나의 트릭플라워!", "마스카나", "메가리자몽Y") is True
+    print("\n✅ 자막 아군/상대 판별 검증 통과!")
+
+
 if __name__ == "__main__":
     print("=" * 60)
     print("  포챔스 배틀 어시스턴트 - 배틀 상태 엔진(BattleStateTracker) 단위 테스트")
@@ -526,6 +755,11 @@ if __name__ == "__main__":
     test_mega_normalization_and_auto_metadata()
     test_field_trick_room_overrides_and_defense_calc()
     test_stealth_rock_subtitle_and_active_ko_calc()
+    test_move_priority_cache_preserves_low_priority()
+    test_focus_sash_strict_conditions()
+    test_speed_boost_incremental_and_manual_preserve()
+    test_mixed_physical_and_special_bulk_inference()
+    test_subtitle_resolve_mega_xyz_and_porygon_z()
 
     print("\n" + "=" * 60)
     print("  🎉 모든 배틀 상태 추적 및 동적 추론 테스트 통과!")
