@@ -42,7 +42,15 @@ python test_battle_state.py     # 배틀 상태 추적(가속/랭크업/메가�
 python test_step3_3_vision.py   # 배틀 녹화 영상(.mp4) 전 구간 시계열 추적 & 실시간 의사결정 브리핑
 ```
 
+### 5. Step 4 싱글 배틀 데이터 API 동기화 및 메타 연동 테스트
+```powershell
+# Windows PowerShell
+python scripts/sync_battle_meta.py --top-n 100  # 싱글 상위 100위 배틀 메타 로컬 캐시 동기화
+python test_meta_store.py                       # 메타 캐시, 6케이스 후보 확장·역추론 필터링 단위 테스트
+```
+
 ## 📚 문서 목록
 * [Step 1: 계산 엔진 통합 상세 가이드](docs/STEP1_GUIDE.md)
 * [Step 2: 한영 데이터 링크 및 파티 스펙 가이드](docs/STEP2_GUIDE.md)
 * [Step 3: 화면 인식, 비전 파이프라인 및 배틀 어드바이저 가이드](docs/STEP3_GUIDE.md)
+* [Step 4: 싱글 배틀 데이터 API 연동 및 픽률 기반 어드바이저 고도화 가이드](docs/STEP4_GUIDE.md)

@@ -31,3 +31,6 @@ data/icons/
 data/sprites/
 data/csv/
 data/img/
+
+# 배틀 메타 캐시 무시
+data/battle_meta_*.json

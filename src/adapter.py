@@ -19,6 +19,13 @@ _BASE_SPECIES_ALIASES = {
     "Floette": "Floette-Eternal",
     "Meowstic-M": "Meowstic",
 }
+_SHOWDOWN_ID_ALIASES = {
+    "aegislashshield": "aegislash",
+    "aegislashblade": "aegislash",
+    "vivillon": "vivillonfancy",
+    "maushold": "mausholdfour",
+    "squawkabilly": "squawkabillyyellow",
+}
 
 
 class DataAdapter:
@@ -99,6 +106,18 @@ class DataAdapter:
             return name_ko_or_en
         base_en = self.normalize_base_species_en(name_ko_or_en)
         return self.to_species_ko(base_en)
+
+    def to_showdown_id(self, name_ko_or_en: str, normalize_mega: bool = True) -> str:
+        """종족명(한글/영문)을 championsbattledata.com 조회용 showdownId로 변환합니다."""
+        if not name_ko_or_en:
+            return ""
+        en = (
+            self.normalize_base_species_en(name_ko_or_en)
+            if normalize_mega
+            else self.to_species_en(name_ko_or_en)
+        )
+        sid = re.sub(r"[^a-z0-9]", "", en.lower())
+        return _SHOWDOWN_ID_ALIASES.get(sid, sid)
 
     def to_move_en(self, move_ko: str) -> str:
         """기술 한글명 -> 영문 기술명"""

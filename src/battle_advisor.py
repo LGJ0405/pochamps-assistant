@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Set, Tuple, Union
 
 from .adapter import DataAdapter
 from .calc_bridge import CalcBridge
+from .meta_store import BattleMetaStore
 from .schemas import Boosts, CalcRequest, FieldInput, PokemonInput, StatSpread
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -95,6 +96,74 @@ _BULK_OVERRIDE_PRESETS: Dict[str, Tuple[str, str, StatSpread]] = {
     for label, nat_ko, evs in (_PHYSICAL_BULK_PRESETS + _SPECIAL_BULK_PRESETS)
 }
 
+# 25종 성격별 상승/하락 스탯 매핑
+_NATURE_MODIFIERS: Dict[str, Tuple[str, str]] = {
+    "Lonely": ("atk", "def"),
+    "Brave": ("atk", "spe"),
+    "Adamant": ("atk", "spa"),
+    "Naughty": ("atk", "spd"),
+    "Bold": ("def", "atk"),
+    "Relaxed": ("def", "spe"),
+    "Impish": ("def", "spa"),
+    "Lax": ("def", "spd"),
+    "Timid": ("spe", "atk"),
+    "Hasty": ("spe", "def"),
+    "Jolly": ("spe", "spa"),
+    "Naive": ("spe", "spd"),
+    "Modest": ("spa", "atk"),
+    "Mild": ("spa", "def"),
+    "Quiet": ("spa", "spe"),
+    "Rash": ("spa", "spd"),
+    "Calm": ("spd", "atk"),
+    "Gentle": ("spd", "def"),
+    "Sassy": ("spd", "spe"),
+    "Careful": ("spd", "spa"),
+    "Hardy": ("", ""),
+    "Docile": ("", ""),
+    "Serious": ("", ""),
+    "Bashful": ("", ""),
+    "Quirky": ("", ""),
+}
+
+
+def _nature_sign(nature_en: str, stat_key: str) -> int:
+    """성격이 특정 능력치(atk/def/spa/spd/spe)를 올리면 +1, 내리면 -1, 무관하면 0을 반환합니다."""
+    up, down = _NATURE_MODIFIERS.get(nature_en, ("", ""))
+    if up == stat_key:
+        return 1
+    if down == stat_key:
+        return -1
+    return 0
+
+
+def _format_evs_short(evs: StatSpread) -> str:
+    """0이 아닌 SP 분배만 'H2 A32 S32' 형식으로 간결하게 포맷합니다."""
+    parts = []
+    for attr, tag in (
+        ("hp", "H"),
+        ("atk", "A"),
+        ("def_", "B"),
+        ("spa", "C"),
+        ("spd", "D"),
+        ("spe", "S"),
+    ):
+        val = int(getattr(evs, attr, 0) or 0)
+        if val > 0:
+            parts.append(f"{tag}{val}")
+    return " ".join(parts) if parts else "무투자"
+
+
+def _spread_from_dict(evs_dict: Dict[str, Any]) -> StatSpread:
+    """API stat_points 딕셔너리를 StatSpread로 변환합니다."""
+    return StatSpread(
+        hp=int(evs_dict.get("hp", 0) or 0),
+        atk=int(evs_dict.get("atk", 0) or 0),
+        def_=int(evs_dict.get("def", 0) or 0),
+        spa=int(evs_dict.get("spa", 0) or 0),
+        spd=int(evs_dict.get("spd", 0) or 0),
+        spe=int(evs_dict.get("spe", 0) or 0),
+    )
+
 
 @dataclass
 class SpeedTier:
@@ -104,6 +173,42 @@ class SpeedTier:
     effective_spe: int          # 현재 랭크 반영 실수치
     relation: str               # "ally_faster", "enemy_faster", "speed_tie"
     is_eliminated: bool = False # 인게임 선후공 역추론으로 배제되었는지 여부
+    elim_reason: str = ""
+
+
+@dataclass
+class EnemySpreadCandidate:
+    """상대 노력치/성격 후보 케이스 (메타 상위 + 무보정/준보정/극보정 기준축)"""
+    case_id: str
+    label: str
+    source: str                         # "meta" | "reference" | "meta+reference"
+    meta_rank: Optional[int] = None
+    meta_pct: float = 0.0
+    ref_kind: str = ""                  # "", "무보정", "준보정", "극보정"
+    nature_en: str = "Serious"
+    nature_ko: str = "성실"
+    evs: StatSpread = field(default_factory=StatSpread)
+    base_spe: Optional[int] = None
+    is_eliminated: bool = False
+    elim_reason: str = ""
+
+
+@dataclass
+class MoveCaseCalc:
+    """단일 후보 케이스별 데미지 계산 요약"""
+    case_id: str
+    label: str
+    source: str
+    meta_rank: Optional[int] = None
+    meta_pct: float = 0.0
+    ref_kind: str = ""
+    nature_ko: str = ""
+    evs_summary: str = ""
+    damage_range: tuple[int, int] = (0, 0)
+    percent_range_str: str = ""
+    ko_desc: str = ""
+    is_ko: bool = False
+    is_eliminated: bool = False
     elim_reason: str = ""
 
 
@@ -118,6 +223,7 @@ class MoveCalcBrief:
     full_desc: str                # 쇼다운 전체 계산 결과 문구
     category: str = "Physical"    # "Physical", "Special", "Status"
     is_ko: bool = False           # 최소 데미지만으로 현재 잔여 HP 이상인가
+    case_calcs: List[MoveCaseCalc] = field(default_factory=list)
 
 
 @dataclass
@@ -160,6 +266,12 @@ class TurnDecisionBrief:
     # 변화기 (Status) 목록 (결정력 계산 제외)
     ally_status_moves: List[str] = field(default_factory=list)
     enemy_status_moves: List[str] = field(default_factory=list)
+    # 싱글 배틀 메타 통계 요약 및 6케이스 후보 목록
+    enemy_meta_rank: Optional[int] = None
+    enemy_meta_top_items: List[Tuple[str, float]] = field(default_factory=list)
+    enemy_meta_top_abilities: List[Tuple[str, float]] = field(default_factory=list)
+    enemy_meta_top_moves: List[Tuple[str, float]] = field(default_factory=list)
+    enemy_candidates: List[EnemySpreadCandidate] = field(default_factory=list)
 
     def format_console_text(self) -> str:
         """콘솔 출력용 깔끔한 브리핑 문자열 생성"""
@@ -185,9 +297,36 @@ class TurnDecisionBrief:
         if info_parts:
             lines.append(f"   🔍 [상대 정보 분석]: {' | '.join(info_parts)}")
 
+        # 싱글 배틀 메타 요약
+        if self.enemy_meta_rank is not None or self.enemy_meta_top_items:
+            rank_tag = f"#{self.enemy_meta_rank}" if self.enemy_meta_rank is not None else "정보"
+            meta_parts = []
+            if self.enemy_meta_top_items:
+                item_str = ", ".join(f"{name} {pct:.1f}%" for name, pct in self.enemy_meta_top_items[:3])
+                meta_parts.append(f"도구: {item_str}")
+            if self.enemy_meta_top_abilities:
+                ab_str = ", ".join(f"{name} {pct:.0f}%" for name, pct in self.enemy_meta_top_abilities[:2])
+                meta_parts.append(f"특성: {ab_str}")
+            if meta_parts:
+                lines.append(f"   📊 [싱글 메타 {rank_tag}]: {' | '.join(meta_parts)}")
+
         # 특별 전황 경고 (선후공 역전 경고 등)
         for warn in self.warning_notes:
             lines.append(f"   {warn}")
+
+        def _append_case_summary(m: MoveCalcBrief) -> None:
+            if not m.case_calcs:
+                return
+            alive = [c for c in m.case_calcs if not c.is_eliminated]
+            if not alive:
+                return
+            snippets = []
+            for c in alive[:4]:
+                short_lbl = c.label.split(" (")[0]
+                snippets.append(f"{short_lbl}: {c.percent_range_str}")
+            extra_cnt = len(alive) - len(snippets)
+            tail = f" 외 {extra_cnt}건" if extra_cnt > 0 else ""
+            lines.append(f"         · [후보 {len(alive)}/{len(m.case_calcs)}] {' | '.join(snippets)}{tail}")
 
         if self.offense_moves:
             lines.append(f"   🗡️ [내 공격 기술 ({self.ally_species_ko} ➔ {self.enemy_species_ko})]")
@@ -197,6 +336,7 @@ class TurnDecisionBrief:
                     f"      - {m.move_ko:12s} ({m.move_en:16s}): "
                     f"{m.damage_range[0]:3d}~{m.damage_range[1]:3d} ({m.percent_range_str}){ko_tag}"
                 )
+                _append_case_summary(m)
 
         if self.defense_moves:
             lines.append(f"   🛡️ [확인된 상대 기술 피격 예상 ({self.enemy_species_ko} ➔ {self.ally_species_ko})]")
@@ -206,6 +346,7 @@ class TurnDecisionBrief:
                     f"      - {m.move_ko:12s} ({m.move_en:16s}): "
                     f"{m.damage_range[0]:3d}~{m.damage_range[1]:3d} ({m.percent_range_str}){ko_tag}"
                 )
+                _append_case_summary(m)
 
         if self.ally_status_moves:
             status_str = ", ".join(self.ally_status_moves)
@@ -662,6 +803,8 @@ class BattleAdvisor:
         my_team_path: Optional[Union[str, Path]] = None,
         meta_samples_path: Optional[Union[str, Path]] = None,
         active_team: Optional[str] = None,
+        meta_store: Optional[BattleMetaStore] = None,
+        use_meta_store: bool = True,
     ):
         self.bridge = bridge
         self._owns_bridge = False
@@ -669,12 +812,20 @@ class BattleAdvisor:
         self.my_team_path = Path(my_team_path or MY_TEAM_PATH)
         self.meta_samples_path = Path(meta_samples_path) if meta_samples_path else None
         self.active_team: Optional[str] = active_team
+        if meta_store is not None:
+            self.meta_store: Optional[BattleMetaStore] = meta_store
+        elif use_meta_store:
+            self.meta_store = BattleMetaStore(adapter=self.adapter, online=False)
+        else:
+            self.meta_store = None
 
         self.tracker = BattleStateTracker(self.adapter)
 
         self._my_team: Dict[str, Any] = {}
         self._meta_samples: Dict[str, Any] = {}
         self._speed_tier_cache: Dict[tuple, Tuple[List[Tuple[str, int, int]], Optional[int]]] = {}
+        self._candidate_speed_cache: Dict[Tuple[str, int, int], int] = {}
+        self._candidate_max_hp_cache: Dict[Tuple[str, int], int] = {}
         self._move_priority_cache: Dict[str, int] = {}
         self.reload_data()
 
@@ -794,6 +945,307 @@ class BattleAdvisor:
         if base_name in self._meta_samples and self._meta_samples[base_name]:
             return self._meta_samples[base_name][0]
         return None
+
+    def get_enemy_meta(self, species_ko: str) -> Optional[dict]:
+        """로컬 싱글 배틀 메타 캐시에서 상대 포켓몬의 통계를 조회합니다 (메가폼 자동 정규화)."""
+        if self.meta_store is None:
+            return None
+        return self.meta_store.get_meta(species_ko, fetch_if_missing=False)
+
+    @staticmethod
+    def _pair_nature_for_spread(evs_dict: Dict[str, Any], meta_natures: List[Dict[str, Any]]) -> str:
+        """주어진 SP 분배와 충돌하지 않는 최상위 픽률 성격을 자동 페어링합니다."""
+        stat_keys = ("atk", "def", "spa", "spd", "spe")
+        invested = {k for k in stat_keys if int(evs_dict.get(k, 0) or 0) >= 16}
+        if not invested:
+            invested = {k for k in stat_keys if int(evs_dict.get(k, 0) or 0) > 0}
+
+        # Pass 1: 주 투자 능력치를 올리고 다른 투자 능력치를 깎지 않는 최상위 성격
+        for nat in meta_natures:
+            up = str(nat.get("stat_up") or "")
+            down = str(nat.get("stat_down") or "")
+            if up in invested and down not in invested:
+                return str(nat.get("name") or "Serious")
+
+        # Pass 2: 주 투자 능력치를 깎지 않는 최상위 성격
+        for nat in meta_natures:
+            down = str(nat.get("stat_down") or "")
+            if down not in invested:
+                return str(nat.get("name") or "Serious")
+
+        # Pass 3: 최상위 성격 또는 중립 폴백
+        if meta_natures:
+            return str(meta_natures[0].get("name") or "Serious")
+        return "Serious"
+
+    def _resolve_enemy_species_en(self, enemy_species_ko: str, is_enemy_mega: bool = False) -> str:
+        """상대 한글 종족명 및 메가진화 여부를 계산기용 정식 영문 종족명으로 변환합니다."""
+        s_en = self.adapter.to_species_en(enemy_species_ko)
+        mega_flag = is_enemy_mega or self.adapter.is_mega_species(enemy_species_ko)
+        if mega_flag and "-mega" not in s_en.lower():
+            base_ko = self.adapter.normalize_base_species_ko(enemy_species_ko)
+            mega_en = self.adapter.to_species_en(f"메가{base_ko}")
+            if mega_en and "-mega" in mega_en.lower():
+                s_en = mega_en
+        return s_en
+
+    def _get_candidate_base_speed(self, species_en: str, spe_sp: int, nature_en: str) -> int:
+        """특정 종족/SP/성격 조합의 0랭크 기본 스피드 실수치를 캐시하여 반환합니다."""
+        spe_sign = _nature_sign(nature_en, "spe")
+        cache_key = (species_en, int(spe_sp), spe_sign)
+        if cache_key in self._candidate_speed_cache:
+            return self._candidate_speed_cache[cache_key]
+
+        bridge = self._get_or_create_bridge()
+        dummy_atk = PokemonInput(species="Pikachu", level=50)
+        dfn = PokemonInput(
+            species=species_en,
+            level=50,
+            nature=nature_en,
+            evs=StatSpread(spe=int(spe_sp)),
+        )
+        res = bridge.calculate(CalcRequest(attacker=dummy_atk, defender=dfn, move="Tackle", gen=0))
+        val = int(res.defender_raw_stats.get("spe", 100)) if res.ok else 100
+        self._candidate_speed_cache[cache_key] = val
+        return val
+
+    def _get_candidate_max_hp(self, species_en: str, hp_sp: int) -> int:
+        """특정 종족/HP SP 조합의 최대 HP 실수치를 캐시하여 반환합니다."""
+        cache_key = (species_en, int(hp_sp))
+        if cache_key in self._candidate_max_hp_cache:
+            return self._candidate_max_hp_cache[cache_key]
+
+        bridge = self._get_or_create_bridge()
+        dummy_atk = PokemonInput(species="Pikachu", level=50)
+        dfn = PokemonInput(
+            species=species_en,
+            level=50,
+            evs=StatSpread(hp=int(hp_sp)),
+        )
+        res = bridge.calculate(CalcRequest(attacker=dummy_atk, defender=dfn, move="Tackle", gen=0))
+        val = int(res.defender_stats.get("hp", 150)) if res.ok else 150
+        self._candidate_max_hp_cache[cache_key] = val
+        return val
+
+    @staticmethod
+    def _axis_signature(axis: str, evs: StatSpread, nature_en: str) -> tuple:
+        """축별(물리내구/특수내구/물리공격/특수공격/바디프레스) 중복 판별 시그니처를 반환합니다."""
+        if axis == "phys_def":
+            return (evs.hp, evs.def_, _nature_sign(nature_en, "def"))
+        if axis == "spec_def":
+            return (evs.hp, evs.spd, _nature_sign(nature_en, "spd"))
+        if axis == "phys_atk":
+            return (evs.atk, _nature_sign(nature_en, "atk"))
+        if axis == "spec_atk":
+            return (evs.spa, _nature_sign(nature_en, "spa"))
+        if axis == "body_press_atk":
+            return (evs.def_, _nature_sign(nature_en, "def"))
+        return (evs.hp, evs.def_, _nature_sign(nature_en, "def"))
+
+    @staticmethod
+    def _reference_specs_for_axis(axis: str) -> List[Tuple[str, str, str, StatSpread]]:
+        """축별 기본 기준축 3종 (case_id, ref_kind, nature_en, StatSpread)을 반환합니다."""
+        if axis == "phys_def":
+            return [
+                ("ref_none", "무보정", "Serious", StatSpread()),
+                ("ref_semi", "준보정", "Serious", StatSpread(hp=32, def_=32)),
+                ("ref_max", "극보정", "Impish", StatSpread(hp=32, def_=32)),
+            ]
+        if axis == "spec_def":
+            return [
+                ("ref_none", "무보정", "Serious", StatSpread()),
+                ("ref_semi", "준보정", "Serious", StatSpread(hp=32, spd=32)),
+                ("ref_max", "극보정", "Calm", StatSpread(hp=32, spd=32)),
+            ]
+        if axis == "phys_atk":
+            return [
+                ("ref_none", "무보정", "Serious", StatSpread()),
+                ("ref_semi", "준보정", "Serious", StatSpread(atk=32)),
+                ("ref_max", "극보정", "Adamant", StatSpread(atk=32)),
+            ]
+        if axis == "spec_atk":
+            return [
+                ("ref_none", "무보정", "Serious", StatSpread()),
+                ("ref_semi", "준보정", "Serious", StatSpread(spa=32)),
+                ("ref_max", "극보정", "Modest", StatSpread(spa=32)),
+            ]
+        if axis == "body_press_atk":
+            return [
+                ("ref_none", "무보정", "Serious", StatSpread()),
+                ("ref_semi", "준보정", "Serious", StatSpread(def_=32)),
+                ("ref_max", "극보정", "Impish", StatSpread(def_=32)),
+            ]
+        return [
+            ("ref_none", "무보정", "Serious", StatSpread()),
+            ("ref_semi", "준보정", "Serious", StatSpread(hp=32, def_=32)),
+            ("ref_max", "극보정", "Impish", StatSpread(hp=32, def_=32)),
+        ]
+
+    def _apply_deduction_filters(
+        self,
+        candidates: List[EnemySpreadCandidate],
+        enemy_mem: PokemonBattleMemory,
+        axis: str,
+    ) -> None:
+        """인게임 스피드 역추론 및 물리/특수 내구 역산과 모순되는 후보를 배제 표시합니다."""
+        phys_cands = enemy_mem.inferred_phys_bulk_candidates
+        spec_cands = enemy_mem.inferred_spec_bulk_candidates
+        all_bulk_cands = (phys_cands or set()) | (spec_cands or set())
+
+        require_h32 = bool(all_bulk_cands) and all(lbl.startswith("H32") for lbl in all_bulk_cands)
+        require_h2 = bool(all_bulk_cands) and all(lbl.startswith("H2") for lbl in all_bulk_cands)
+
+        for cand in candidates:
+            reasons: List[str] = []
+
+            # 1. 스피드 역추론 필터 (메타 후보 대상)
+            if cand.source in ("meta", "meta+reference") and cand.base_spe is not None:
+                if (
+                    enemy_mem.max_possible_base_spe is not None
+                    and cand.base_spe > enemy_mem.max_possible_base_spe
+                ):
+                    reasons.append(f"선공 역추론 배제 (S{cand.base_spe} > {enemy_mem.max_possible_base_spe})")
+                elif enemy_mem.min_possible_base_spe is not None:
+                    if not enemy_mem.scarf_possible and cand.base_spe < enemy_mem.min_possible_base_spe:
+                        reasons.append(f"후공 역추론 배제 (S{cand.base_spe} < {enemy_mem.min_possible_base_spe})")
+                    elif enemy_mem.scarf_possible and int(cand.base_spe * 1.5) < enemy_mem.min_possible_base_spe:
+                        reasons.append(f"후공 역추론 배제 (스카프 S{int(cand.base_spe * 1.5)} < {enemy_mem.min_possible_base_spe})")
+
+            # 2. 내구 역산 필터 (공유 HP 축 + B/D 축; 순수 공격 기준축은 HP/B/D=0이므로 제외)
+            is_def_axis = axis in ("phys_def", "spec_def")
+            apply_bulk = is_def_axis or (cand.source in ("meta", "meta+reference"))
+            if apply_bulk and all_bulk_cands:
+                if require_h32 and cand.evs.hp < 16:
+                    reasons.append("내구 역산 배제 (H32 필요)")
+                elif require_h2 and cand.evs.hp > 16:
+                    reasons.append("내구 역산 배제 (H투자 배제)")
+
+                if (axis == "phys_def" or cand.source in ("meta", "meta+reference")) and phys_cands:
+                    has_b0 = any("B0" in lbl for lbl in phys_cands)
+                    has_b32 = any("B32" in lbl for lbl in phys_cands)
+                    only_b32_plus = all("B32+" in lbl for lbl in phys_cands)
+                    if not has_b0 and cand.evs.def_ < 16:
+                        reasons.append("물리내구 역산 배제 (B32 필요)")
+                    elif only_b32_plus and _nature_sign(cand.nature_en, "def") < 1:
+                        reasons.append("물리내구 역산 배제 (B+성격 필요)")
+                    elif not has_b32 and cand.evs.def_ > 16:
+                        reasons.append("물리내구 역산 배제 (B투자 배제)")
+
+                if (axis == "spec_def" or cand.source in ("meta", "meta+reference")) and spec_cands:
+                    has_d0 = any("D0" in lbl for lbl in spec_cands)
+                    has_d32 = any("D32" in lbl for lbl in spec_cands)
+                    only_d32_plus = all("D32+" in lbl for lbl in spec_cands)
+                    if not has_d0 and cand.evs.spd < 16:
+                        reasons.append("특수내구 역산 배제 (D32 필요)")
+                    elif only_d32_plus and _nature_sign(cand.nature_en, "spd") < 1:
+                        reasons.append("특수내구 역산 배제 (D+성격 필요)")
+                    elif not has_d32 and cand.evs.spd > 16:
+                        reasons.append("특수내구 역산 배제 (D투자 배제)")
+
+            if reasons:
+                cand.is_eliminated = True
+                cand.elim_reason = " / ".join(reasons)
+
+    def build_enemy_candidates(
+        self,
+        enemy_species_ko: str,
+        axis: str = "phys_def",
+        is_enemy_mega: bool = False,
+        max_cases: int = 6,
+        base_meta_count: int = 3,
+        max_meta_rank: int = 6,
+    ) -> List[EnemySpreadCandidate]:
+        """
+        메타 상위 1~3위 + 기준축 3종(무보정/준보정/극보정) = 최대 6케이스 후보를 생성합니다.
+        1~3위 중 기준축과 중복되는 케이스가 있으면 최대 6위까지 확장해 고유 케이스를 채웁니다.
+        """
+        ref_specs = self._reference_specs_for_axis(axis)
+        ref_cands: List[EnemySpreadCandidate] = []
+        ref_by_sig: Dict[tuple, EnemySpreadCandidate] = {}
+
+        for case_id, ref_kind, nat_en, evs in ref_specs:
+            nat_ko = self.adapter.to_nature_ko(nat_en)
+            cand = EnemySpreadCandidate(
+                case_id=case_id,
+                label=f"{ref_kind} ({_format_evs_short(evs)} {nat_ko})",
+                source="reference",
+                ref_kind=ref_kind,
+                nature_en=nat_en,
+                nature_ko=nat_ko,
+                evs=evs,
+            )
+            sig = self._axis_signature(axis, evs, nat_en)
+            ref_cands.append(cand)
+            ref_by_sig[sig] = cand
+
+        meta = self.get_enemy_meta(enemy_species_ko)
+        extra_meta_cands: List[EnemySpreadCandidate] = []
+        if meta and meta.get("spreads"):
+            meta_natures = meta.get("natures", [])
+            seen_meta_sigs: Set[tuple] = set()
+            target_extra = max(0, min(base_meta_count, max_cases - len(ref_cands)))
+
+            for sp in meta.get("spreads", [])[:max_meta_rank]:
+                m_rank = int(sp.get("rank", 0) or 0)
+                m_pct = float(sp.get("pct", 0.0) or 0.0)
+                evs_dict = sp.get("evs") or {}
+                nat_en = self._pair_nature_for_spread(evs_dict, meta_natures)
+                nat_ko = self.adapter.to_nature_ko(nat_en)
+                evs = _spread_from_dict(evs_dict)
+                sig = self._axis_signature(axis, evs, nat_en)
+
+                if sig in ref_by_sig:
+                    ref_cand = ref_by_sig[sig]
+                    if ref_cand.meta_rank is None:
+                        ref_cand.source = "meta+reference"
+                        ref_cand.meta_rank = m_rank
+                        ref_cand.meta_pct = m_pct
+                        ref_cand.nature_en = nat_en
+                        ref_cand.nature_ko = nat_ko
+                        ref_cand.evs = evs
+                        ref_cand.label = (
+                            f"{ref_cand.ref_kind}·메타{m_rank}위 "
+                            f"({_format_evs_short(evs)} {nat_ko} {m_pct:.1f}%)"
+                        )
+                    continue
+
+                if sig in seen_meta_sigs:
+                    continue
+                seen_meta_sigs.add(sig)
+
+                extra_meta_cands.append(
+                    EnemySpreadCandidate(
+                        case_id=f"meta_{m_rank}",
+                        label=f"메타{m_rank}위 ({_format_evs_short(evs)} {nat_ko} {m_pct:.1f}%)",
+                        source="meta",
+                        meta_rank=m_rank,
+                        meta_pct=m_pct,
+                        nature_en=nat_en,
+                        nature_ko=nat_ko,
+                        evs=evs,
+                    )
+                )
+                if len(extra_meta_cands) >= target_extra:
+                    break
+
+        # 메타 태그가 있는 후보(순위순) + 나머지 기준축(무보정/준보정/극보정 순) 정렬
+        meta_tagged = [c for c in ref_cands if c.meta_rank is not None] + extra_meta_cands
+        meta_tagged.sort(key=lambda c: c.meta_rank if c.meta_rank is not None else 999)
+        pure_refs = [c for c in ref_cands if c.meta_rank is None]
+        candidates = (meta_tagged + pure_refs)[:max_cases]
+
+        species_en = self._resolve_enemy_species_en(enemy_species_ko, is_enemy_mega=is_enemy_mega)
+        for cand in candidates:
+            if cand.source in ("meta", "meta+reference"):
+                cand.base_spe = self._get_candidate_base_speed(
+                    species_en=species_en,
+                    spe_sp=cand.evs.spe,
+                    nature_en=cand.nature_en,
+                )
+
+        enemy_mem = self.tracker.get_or_create_memory(enemy_species_ko, is_ally=False)
+        self._apply_deduction_filters(candidates, enemy_mem, axis)
+        return candidates
 
     def _translate_ko_desc(self, full_desc: str) -> str:
         """쇼다운 KO 문구를 직관적인 한국어 문구로 번역/정제"""
@@ -1509,6 +1961,35 @@ class BattleAdvisor:
             else ""
         )
 
+        # 싱글 배틀 메타 요약 추출 및 축별 6케이스 후보 캐시
+        enemy_meta = self.get_enemy_meta(enemy_species_ko)
+        enemy_meta_rank: Optional[int] = (
+            int(enemy_meta["rank"]) if (enemy_meta and enemy_meta.get("rank") is not None) else None
+        )
+        enemy_meta_top_items: List[Tuple[str, float]] = [
+            (self.adapter.to_item_ko(it["name"]), float(it.get("pct", 0.0)))
+            for it in (enemy_meta.get("items", [])[:4] if enemy_meta else [])
+        ]
+        enemy_meta_top_abilities: List[Tuple[str, float]] = [
+            (self.adapter.to_ability_ko(ab["name"]), float(ab.get("pct", 0.0)))
+            for ab in (enemy_meta.get("abilities", [])[:3] if enemy_meta else [])
+        ]
+        enemy_meta_top_moves: List[Tuple[str, float]] = [
+            (self.adapter.to_move_ko(mv["name"]), float(mv.get("pct", 0.0)))
+            for mv in (enemy_meta.get("moves", [])[:6] if enemy_meta else [])
+        ]
+
+        axis_candidates_cache: Dict[str, List[EnemySpreadCandidate]] = {}
+
+        def _get_axis_candidates(axis_name: str) -> List[EnemySpreadCandidate]:
+            if axis_name not in axis_candidates_cache:
+                axis_candidates_cache[axis_name] = self.build_enemy_candidates(
+                    enemy_species_ko=enemy_species_ko,
+                    axis=axis_name,
+                    is_enemy_mega=enemy_mega_flag,
+                )
+            return axis_candidates_cache[axis_name]
+
         # 4. 아군 공격 기술 계산 (아군 ➔ 상대)
         offense_moves: List[MoveCalcBrief] = []
         ally_status_moves: List[str] = []
@@ -1556,6 +2037,62 @@ class BattleAdvisor:
             if not ko_desc and is_ko:
                 ko_desc = "💥 확정 1타 (KO)"
 
+            def_axis = "phys_def" if res.move_category == "Physical" else "spec_def"
+            case_calcs: List[MoveCaseCalc] = []
+            for cand in _get_axis_candidates(def_axis):
+                cand_max_hp = self._get_candidate_max_hp(enemy_input.species, cand.evs.hp)
+                cand_cur_hp = (
+                    max(1, int(round(cand_max_hp * (enemy_hp_percent / 100.0))))
+                    if enemy_hp_percent > 0
+                    else 0
+                )
+                cand_dfn = PokemonInput(
+                    species=enemy_input.species,
+                    level=enemy_input.level,
+                    item=enemy_input.item,
+                    ability=enemy_input.ability,
+                    nature=cand.nature_en,
+                    evs=cand.evs,
+                    ivs=enemy_input.ivs,
+                    boosts=enemy_input.boosts,
+                    status=enemy_input.status,
+                    cur_hp=cand_cur_hp,
+                )
+                c_res = bridge.calculate(
+                    CalcRequest(
+                        attacker=ally_input,
+                        defender=cand_dfn,
+                        move=m_en,
+                        field=field_state,
+                        gen=0,
+                    )
+                )
+                if not c_res.ok:
+                    continue
+                c_min, c_max = self._parse_damage_range(c_res.damage)
+                c_is_ko = (c_min >= cand_cur_hp) if cand_cur_hp > 0 else False
+                c_ko_desc = self._translate_ko_desc(c_res.full_desc or c_res.desc)
+                if not c_ko_desc and c_is_ko:
+                    c_ko_desc = "💥 확정 1타 (KO)"
+                case_calcs.append(
+                    MoveCaseCalc(
+                        case_id=cand.case_id,
+                        label=cand.label,
+                        source=cand.source,
+                        meta_rank=cand.meta_rank,
+                        meta_pct=cand.meta_pct,
+                        ref_kind=cand.ref_kind,
+                        nature_ko=cand.nature_ko,
+                        evs_summary=_format_evs_short(cand.evs),
+                        damage_range=(c_min, c_max),
+                        percent_range_str=c_res.move_desc or f"{c_min}~{c_max}",
+                        ko_desc=c_ko_desc,
+                        is_ko=c_is_ko,
+                        is_eliminated=cand.is_eliminated,
+                        elim_reason=cand.elim_reason,
+                    )
+                )
+
             offense_moves.append(
                 MoveCalcBrief(
                     move_ko=m_ko,
@@ -1566,6 +2103,7 @@ class BattleAdvisor:
                     full_desc=res.full_desc or res.desc,
                     category=res.move_category or "Physical",
                     is_ko=is_ko,
+                    case_calcs=case_calcs,
                 )
             )
 
@@ -1606,6 +2144,61 @@ class BattleAdvisor:
                 if not ko_desc and is_ko:
                     ko_desc = "💥 확정 1타 (KO)"
 
+                if em_en == "Body Press":
+                    atk_axis = "body_press_atk"
+                elif d_res.move_category == "Physical":
+                    atk_axis = "phys_atk"
+                else:
+                    atk_axis = "spec_atk"
+
+                def_case_calcs: List[MoveCaseCalc] = []
+                for cand in _get_axis_candidates(atk_axis):
+                    cand_atk = PokemonInput(
+                        species=enemy_input.species,
+                        level=enemy_input.level,
+                        item=enemy_input.item,
+                        ability=enemy_input.ability,
+                        nature=cand.nature_en,
+                        evs=cand.evs,
+                        ivs=enemy_input.ivs,
+                        boosts=enemy_input.boosts,
+                        status=enemy_input.status,
+                    )
+                    cd_res = bridge.calculate(
+                        CalcRequest(
+                            attacker=cand_atk,
+                            defender=ally_with_cur_hp,
+                            move=em_en,
+                            field=swapped_field,
+                            gen=0,
+                        )
+                    )
+                    if not cd_res.ok:
+                        continue
+                    cd_min, cd_max = self._parse_damage_range(cd_res.damage)
+                    cd_is_ko = (cd_min >= ally_cur_hp) if ally_cur_hp > 0 else False
+                    cd_ko_desc = self._translate_ko_desc(cd_res.full_desc or cd_res.desc)
+                    if not cd_ko_desc and cd_is_ko:
+                        cd_ko_desc = "💥 확정 1타 (KO)"
+                    def_case_calcs.append(
+                        MoveCaseCalc(
+                            case_id=cand.case_id,
+                            label=cand.label,
+                            source=cand.source,
+                            meta_rank=cand.meta_rank,
+                            meta_pct=cand.meta_pct,
+                            ref_kind=cand.ref_kind,
+                            nature_ko=cand.nature_ko,
+                            evs_summary=_format_evs_short(cand.evs),
+                            damage_range=(cd_min, cd_max),
+                            percent_range_str=cd_res.move_desc or f"{cd_min}~{cd_max}",
+                            ko_desc=cd_ko_desc,
+                            is_ko=cd_is_ko,
+                            is_eliminated=cand.is_eliminated,
+                            elim_reason=cand.elim_reason,
+                        )
+                    )
+
                 defense_moves.append(
                     MoveCalcBrief(
                         move_ko=em_ko,
@@ -1616,8 +2209,11 @@ class BattleAdvisor:
                         full_desc=d_res.full_desc or d_res.desc,
                         category=d_res.move_category or "Physical",
                         is_ko=is_ko,
+                        case_calcs=def_case_calcs,
                     )
                 )
+
+        enemy_candidates = _get_axis_candidates("phys_def")
 
         ally_pct = (ally_cur_hp / float(ally_max_hp) * 100.0) if ally_max_hp > 0 else 0.0
         ally_boost_desc = self.tracker.format_boosts(ally_mem.boosts)
@@ -1663,4 +2259,9 @@ class BattleAdvisor:
             defense_moves=defense_moves,
             ally_status_moves=ally_status_moves,
             enemy_status_moves=enemy_status_moves,
+            enemy_meta_rank=enemy_meta_rank,
+            enemy_meta_top_items=enemy_meta_top_items,
+            enemy_meta_top_abilities=enemy_meta_top_abilities,
+            enemy_meta_top_moves=enemy_meta_top_moves,
+            enemy_candidates=enemy_candidates,
         )

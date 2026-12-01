@@ -12,6 +12,7 @@ video_tracker.py
 from __future__ import annotations
 
 import copy
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -138,6 +139,7 @@ class BattleVideoTracker:
         ocr: Optional[BattleOCR] = None,
         subtitle_ocr: Optional[BattleSubtitleOCR] = None,
         enable_subtitle_ocr: bool = True,
+        enable_meta_prefetch: bool = False,
         hud_similarity_threshold: float = 60.0,
         preview_avg_threshold: float = 62.0,
         preview_min_threshold: float = 50.0,
@@ -168,6 +170,8 @@ class BattleVideoTracker:
 
         # 실시간 의사결정 브리퍼 (선택적 활성화)
         self.advisor: Optional[Any] = None
+        self.enable_meta_prefetch: bool = enable_meta_prefetch
+        self._meta_prefetched_sids: Set[str] = set()
 
         # 선출 화면에서 확정된 6마리 엔트리 및 배틀 후보 슬러그 집합
         self.locked_enemy_team: List[IconMatchResult] = []
@@ -188,10 +192,52 @@ class BattleVideoTracker:
         self._enemy_candidate_slugs.clear()
         self._ally_candidate_slugs.clear()
         self._last_active_state = None
+        self._meta_prefetched_sids.clear()
         if self.subtitle_ocr is not None:
             self.subtitle_ocr.reset()
         if self.advisor and hasattr(self.advisor, "reset_session"):
             self.advisor.reset_session()
+
+    def prefetch_preview_meta(
+        self,
+        species_list: List[str],
+        async_run: bool = True,
+    ) -> Optional[threading.Thread]:
+        """선출 확정 시 캐시에 없거나 만료된 포켓몬의 배틀 메타를 백그라운드 프리페치합니다."""
+        if not self.enable_meta_prefetch or not species_list:
+            return None
+        meta_store = getattr(self.advisor, "meta_store", None) if self.advisor is not None else None
+        if meta_store is None or not getattr(meta_store, "online", False):
+            return None
+
+        pending_species: List[str] = []
+        for sp in species_list:
+            sid = meta_store.resolve_showdown_id(sp)
+            if not sid or sid in self._meta_prefetched_sids:
+                continue
+            entry = meta_store.get_meta(sp, fetch_if_missing=False)
+            if entry is not None and not meta_store.is_entry_stale(entry):
+                self._meta_prefetched_sids.add(sid)
+                continue
+            self._meta_prefetched_sids.add(sid)
+            pending_species.append(sp)
+
+        if not pending_species:
+            return None
+
+        def _worker() -> None:
+            try:
+                meta_store.prefetch_species(pending_species)
+            except Exception:
+                pass
+
+        if async_run:
+            t = threading.Thread(target=_worker, name="meta-prefetch", daemon=True)
+            t.start()
+            return t
+
+        _worker()
+        return None
 
     def analyze_frame(self, frame: np.ndarray, timestamp_sec: float = 0.0) -> FrameVisionState:
         """단일 프레임을 분석하여 페이즈, 선출 6마리 또는 배틀 필드 포켓몬·체력 정보를 반환합니다."""
@@ -538,9 +584,13 @@ class BattleVideoTracker:
             state = self.analyze_frame(frame, timestamp_sec=round(cur_sec, 1))
             frame_times_ms.append(state.elapsed_ms)
 
-            # 선출 화면 최초 확정 시 콜백 호출
+            # 선출 화면 최초 확정 시 콜백 호출 및 선택적 메타 프리페치
             if not preview_reported and self.locked_enemy_team and self.locked_ally_team:
                 preview_reported = True
+                self.prefetch_preview_meta(
+                    [r.species_ko for r in self.locked_enemy_team],
+                    async_run=True,
+                )
                 if on_event:
                     on_event("preview_locked", {
                         "enemy": list(self.locked_enemy_team),
