@@ -272,6 +272,7 @@ class TurnDecisionBrief:
     enemy_meta_top_abilities: List[Tuple[str, float]] = field(default_factory=list)
     enemy_meta_top_moves: List[Tuple[str, float]] = field(default_factory=list)
     enemy_candidates: List[EnemySpreadCandidate] = field(default_factory=list)
+    predicted_backline: List["BacklineCandidate"] = field(default_factory=list)
 
     def format_console_text(self) -> str:
         """콘솔 출력용 깔끔한 브리핑 문자열 생성"""
@@ -309,6 +310,23 @@ class TurnDecisionBrief:
                 meta_parts.append(f"특성: {ab_str}")
             if meta_parts:
                 lines.append(f"   📊 [싱글 메타 {rank_tag}]: {' | '.join(meta_parts)}")
+
+        # 미등장 뒷라인 예측 요약
+        if self.predicted_backline:
+            dir_arrow = {"mutual": "↔", "forward": "→", "reverse": "←"}
+            bl_parts = []
+            for bc in self.predicted_backline[:3]:
+                if bc.matched_revealed:
+                    ref_str = ", ".join(
+                        f"{rev}{dir_arrow.get(bc.match_directions.get(rev, 'forward'), '→')}#{rk}"
+                        for rev, rk in bc.matched_revealed[:2]
+                    )
+                    bl_parts.append(f"{bc.species_ko}({ref_str})")
+                elif bc.meta_rank is not None:
+                    bl_parts.append(f"{bc.species_ko}(#{bc.meta_rank})")
+                else:
+                    bl_parts.append(bc.species_ko)
+            lines.append(f"   🧩 [뒷라인 유력 후보]: {', '.join(bl_parts)}")
 
         # 특별 전황 경고 (선후공 역전 경고 등)
         for warn in self.warning_notes:
@@ -407,6 +425,60 @@ class PokemonBattleMemory:
     used_moves: List[str] = field(default_factory=list)
 
 
+@dataclass
+class SynergyPair:
+    """선출 6마리 내부의 팀원 시너지 페어"""
+    species_a_ko: str
+    species_b_ko: str
+    rank_a_to_b: Optional[int] = None
+    rank_b_to_a: Optional[int] = None
+    is_mutual: bool = False
+    score: float = 0.0
+
+
+@dataclass
+class BacklineCandidate:
+    """이미 등장한 상대 포켓몬과 시너지가 높은 미등장 뒷라인 후보"""
+    species_ko: str
+    showdown_id: str
+    score: float = 0.0
+    matched_revealed: List[Tuple[str, int]] = field(default_factory=list)
+    match_directions: Dict[str, str] = field(default_factory=dict)
+    meta_rank: Optional[int] = None
+
+
+@dataclass
+class EnemyTeamPreviewBrief:
+    """선출 화면(6v6) 상대 파티 시너지 및 주축 코어 분석 결과"""
+    enemy_team_ko: List[str]
+    synergy_pairs: List[SynergyPair] = field(default_factory=list)
+    core_ranking: List[Tuple[str, float]] = field(default_factory=list)
+    predicted_lead_core: List[str] = field(default_factory=list)
+
+    def format_console_text(self) -> str:
+        """콘솔 출력용 선출 시너지 요약 문자열 생성"""
+        if not self.enemy_team_ko:
+            return ""
+        lines: List[str] = []
+        if self.predicted_lead_core:
+            core_str = ", ".join(self.predicted_lead_core)
+            lines.append(f"   🧩 [상대 주축 시너지 코어]: {core_str}")
+        if self.synergy_pairs:
+            pair_strs: List[str] = []
+            for p in self.synergy_pairs[:4]:
+                if p.is_mutual:
+                    arrow = "↔"
+                elif p.rank_a_to_b is not None:
+                    arrow = "→"
+                else:
+                    arrow = "←"
+                r1 = f"#{p.rank_a_to_b}" if p.rank_a_to_b is not None else "-"
+                r2 = f"#{p.rank_b_to_a}" if p.rank_b_to_a is not None else "-"
+                pair_strs.append(f"{p.species_a_ko}{arrow}{p.species_b_ko}({r1}/{r2})")
+            lines.append(f"   🔗 [주요 팀원 시너지]: {' | '.join(pair_strs)}")
+        return "\n".join(lines)
+
+
 class BattleStateTracker:
     """실시간 배틀 시계열 상태 및 랭크업/도구/특성/스피드·내구 역추론 엔진"""
 
@@ -417,6 +489,8 @@ class BattleStateTracker:
         self.current_enemy_species: Optional[str] = None
         self.ally_memories: Dict[str, PokemonBattleMemory] = {}
         self.enemy_memories: Dict[str, PokemonBattleMemory] = {}
+        self.enemy_preview_team: List[str] = []
+        self.revealed_enemy_species: List[str] = []
         self.field: FieldInput = FieldInput()
         self.manual_weather_override: bool = False
         # 턴별 중복 랭크 적용 방지용: (turn_index, is_ally, stat_key)
@@ -429,9 +503,23 @@ class BattleStateTracker:
         self.current_enemy_species = None
         self.ally_memories.clear()
         self.enemy_memories.clear()
+        self.enemy_preview_team.clear()
+        self.revealed_enemy_species.clear()
         self.field = FieldInput()
         self.manual_weather_override = False
         self._applied_stat_changes.clear()
+
+    def set_enemy_preview_team(self, species_ko_list: List[str]) -> List[str]:
+        """선출 화면에서 확정된 상대 6마리 엔트리를 정규화·중복 제거하여 저장합니다."""
+        normalized: List[str] = []
+        seen: Set[str] = set()
+        for sp in species_ko_list:
+            clean = self.adapter.normalize_base_species_ko(sp)
+            if clean and clean not in seen:
+                seen.add(clean)
+                normalized.append(clean)
+        self.enemy_preview_team = normalized
+        return list(self.enemy_preview_team)
 
     def get_or_create_memory(self, species_ko: str, is_ally: bool) -> PokemonBattleMemory:
         mems = self.ally_memories if is_ally else self.enemy_memories
@@ -657,6 +745,8 @@ class BattleStateTracker:
 
         a_mem = self.get_or_create_memory(clean_a, is_ally=True)
         e_mem = self.get_or_create_memory(clean_e, is_ally=False)
+        if clean_e and clean_e not in self.revealed_enemy_species:
+            self.revealed_enemy_species.append(clean_e)
 
         warnings = self._check_focus_sash_trigger(
             ally_mem=a_mem,
@@ -696,6 +786,8 @@ class BattleStateTracker:
 
         ally_mem = self.get_or_create_memory(clean_a, is_ally=True)
         enemy_mem = self.get_or_create_memory(clean_e, is_ally=False)
+        if clean_e and clean_e not in self.revealed_enemy_species:
+            self.revealed_enemy_species.append(clean_e)
 
         ally_mem.current_form_ko = ally_species_ko
         ally_mem.current_form_en = self.adapter.to_species_en(ally_species_ko)
@@ -951,6 +1043,167 @@ class BattleAdvisor:
         if self.meta_store is None:
             return None
         return self.meta_store.get_meta(species_ko, fetch_if_missing=False)
+
+    def set_enemy_preview_team(self, species_ko_list: List[str]) -> List[str]:
+        """선출 화면에서 확정된 상대 엔트리를 상태 추적기에 등록합니다."""
+        return self.tracker.set_enemy_preview_team(species_ko_list)
+
+    @staticmethod
+    def _teammate_rank_weight(rank: int) -> float:
+        return max(1.0, float(11 - int(rank)))
+
+    def _get_teammate_rank_map(self, species_ko: str) -> Dict[str, int]:
+        """특정 포켓몬의 메타 teammates(1~10위)를 {showdown_id: rank} 딕셔너리로 반환합니다."""
+        meta = self.get_enemy_meta(species_ko)
+        if not meta or self.meta_store is None:
+            return {}
+        rank_map: Dict[str, int] = {}
+        for tm in meta.get("teammates", []):
+            name = str(tm.get("name") or "")
+            rk = int(tm.get("rank", 0) or 0)
+            if not name or rk <= 0:
+                continue
+            sid = self.meta_store.resolve_showdown_id(name)
+            if sid and sid not in rank_map:
+                rank_map[sid] = rk
+        return rank_map
+
+    def analyze_enemy_preview(
+        self, enemy_team_ko: Optional[List[str]] = None
+    ) -> EnemyTeamPreviewBrief:
+        """상대 선출 6마리 내부의 teammates 교차 대조로 핵심 시너지 페어·선출 유력 코어를 산출합니다."""
+        if enemy_team_ko is not None:
+            team_ko: List[str] = []
+            seen: Set[str] = set()
+            for sp in enemy_team_ko:
+                clean = self.adapter.normalize_base_species_ko(sp)
+                if clean and clean not in seen:
+                    seen.add(clean)
+                    team_ko.append(clean)
+        else:
+            team_ko = list(self.tracker.enemy_preview_team)
+
+        if not team_ko or self.meta_store is None:
+            return EnemyTeamPreviewBrief(enemy_team_ko=team_ko)
+
+        sid_by_ko: Dict[str, str] = {
+            ko: self.meta_store.resolve_showdown_id(ko) for ko in team_ko
+        }
+        tm_maps: Dict[str, Dict[str, int]] = {
+            ko: self._get_teammate_rank_map(ko) for ko in team_ko
+        }
+        node_scores: Dict[str, float] = {ko: 0.0 for ko in team_ko}
+        pairs: List[SynergyPair] = []
+
+        for i in range(len(team_ko)):
+            for j in range(i + 1, len(team_ko)):
+                a = team_ko[i]
+                b = team_ko[j]
+                sid_a = sid_by_ko[a]
+                sid_b = sid_by_ko[b]
+                r_ab = tm_maps[a].get(sid_b) if sid_b else None
+                r_ba = tm_maps[b].get(sid_a) if sid_a else None
+                if r_ab is None and r_ba is None:
+                    continue
+
+                is_mutual = (r_ab is not None and r_ba is not None)
+                base_score = (
+                    (self._teammate_rank_weight(r_ab) if r_ab is not None else 0.0)
+                    + (self._teammate_rank_weight(r_ba) if r_ba is not None else 0.0)
+                )
+                score = round(base_score * 1.25, 2) if is_mutual else round(base_score, 2)
+                node_scores[a] += score
+                node_scores[b] += score
+                pairs.append(
+                    SynergyPair(
+                        species_a_ko=a,
+                        species_b_ko=b,
+                        rank_a_to_b=r_ab,
+                        rank_b_to_a=r_ba,
+                        is_mutual=is_mutual,
+                        score=score,
+                    )
+                )
+
+        pairs.sort(key=lambda p: (p.is_mutual, p.score), reverse=True)
+        rank_by_ko = {ko: (self.meta_store.get_rank(ko) or 9999) for ko in team_ko}
+        core_ranking = sorted(
+            [(ko, round(sc, 2)) for ko, sc in node_scores.items()],
+            key=lambda item: (-item[1], rank_by_ko[item[0]]),
+        )
+        predicted_lead_core = [ko for ko, _ in core_ranking[:3]]
+        return EnemyTeamPreviewBrief(
+            enemy_team_ko=team_ko,
+            synergy_pairs=pairs,
+            core_ranking=core_ranking,
+            predicted_lead_core=predicted_lead_core,
+        )
+
+    def predict_enemy_backline(self, max_bring: int = 3) -> List[BacklineCandidate]:
+        """이미 등장한 상대 포켓몬과 teammates 시너지가 높은 미등장 뒷라인 유력 후보를 예측합니다."""
+        preview = self.tracker.enemy_preview_team
+        revealed = self.tracker.revealed_enemy_species
+        if (
+            not preview
+            or not revealed
+            or len(revealed) >= max_bring
+            or self.meta_store is None
+        ):
+            return []
+
+        revealed_set = set(revealed)
+        unrevealed = [ko for ko in preview if ko not in revealed_set]
+        if not unrevealed:
+            return []
+
+        tm_revealed: Dict[str, Dict[str, int]] = {
+            rev: self._get_teammate_rank_map(rev) for rev in revealed
+        }
+        sid_revealed: Dict[str, str] = {
+            rev: self.meta_store.resolve_showdown_id(rev) for rev in revealed
+        }
+
+        candidates: List[BacklineCandidate] = []
+        for cand_ko in unrevealed:
+            cand_sid = self.meta_store.resolve_showdown_id(cand_ko)
+            cand_tm = self._get_teammate_rank_map(cand_ko)
+            total_score = 0.0
+            matched: List[Tuple[str, int]] = []
+            match_directions: Dict[str, str] = {}
+
+            for rev_ko in revealed:
+                r_rev_to_cand = tm_revealed[rev_ko].get(cand_sid) if cand_sid else None
+                rev_sid = sid_revealed[rev_ko]
+                r_cand_to_rev = cand_tm.get(rev_sid) if rev_sid else None
+
+                if r_rev_to_cand is not None:
+                    total_score += self._teammate_rank_weight(r_rev_to_cand)
+                    matched.append((rev_ko, r_rev_to_cand))
+                if r_cand_to_rev is not None:
+                    total_score += 0.6 * self._teammate_rank_weight(r_cand_to_rev)
+                    if r_rev_to_cand is None:
+                        matched.append((rev_ko, r_cand_to_rev))
+                if r_rev_to_cand is not None and r_cand_to_rev is not None:
+                    total_score += 2.0
+                    match_directions[rev_ko] = "mutual"
+                elif r_rev_to_cand is not None:
+                    match_directions[rev_ko] = "forward"
+                elif r_cand_to_rev is not None:
+                    match_directions[rev_ko] = "reverse"
+
+            candidates.append(
+                BacklineCandidate(
+                    species_ko=cand_ko,
+                    showdown_id=cand_sid,
+                    score=round(total_score, 2),
+                    matched_revealed=matched,
+                    match_directions=match_directions,
+                    meta_rank=self.meta_store.get_rank(cand_ko),
+                )
+            )
+
+        candidates.sort(key=lambda c: (-c.score, c.meta_rank or 9999))
+        return candidates
 
     @staticmethod
     def _pair_nature_for_spread(evs_dict: Dict[str, Any], meta_natures: List[Dict[str, Any]]) -> str:
@@ -1707,6 +1960,8 @@ class BattleAdvisor:
             "active_team": self.active_team,
             "active_ally": self.tracker.current_ally_species,
             "active_enemy": self.tracker.current_enemy_species,
+            "enemy_preview_team": list(self.tracker.enemy_preview_team),
+            "revealed_enemy_species": list(self.tracker.revealed_enemy_species),
             "field": asdict(self.tracker.field),
             "manual_weather_override": self.tracker.manual_weather_override,
             "ally_memories": {k: _serialize_mem(v) for k, v in self.tracker.ally_memories.items()},
@@ -2214,6 +2469,7 @@ class BattleAdvisor:
                 )
 
         enemy_candidates = _get_axis_candidates("phys_def")
+        predicted_backline = self.predict_enemy_backline(max_bring=3)
 
         ally_pct = (ally_cur_hp / float(ally_max_hp) * 100.0) if ally_max_hp > 0 else 0.0
         ally_boost_desc = self.tracker.format_boosts(ally_mem.boosts)
@@ -2264,4 +2520,5 @@ class BattleAdvisor:
             enemy_meta_top_abilities=enemy_meta_top_abilities,
             enemy_meta_top_moves=enemy_meta_top_moves,
             enemy_candidates=enemy_candidates,
+            predicted_backline=predicted_backline,
         )

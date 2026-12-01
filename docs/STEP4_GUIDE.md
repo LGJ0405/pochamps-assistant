@@ -21,6 +21,9 @@
    * 교전 중 확보된 선후공 스피드 역추론(`max_possible_base_spe`, `min_possible_base_spe`, 스카프 가능성) 및 물리·특수 내구 역산(`H32`/`H2`, `B`/`D`)과 모순되는 후보는 `is_eliminated=True`로 자동 배제합니다.
 5. **선출 화면 백그라운드 프리페치 (`src/vision/video_tracker.py`)**:
    * `enable_meta_prefetch=True` 활성화 시 `TEAM_PREVIEW` 6v6 엔트리 확정 직후 캐시에 없거나 만료된 상대 포켓몬만 백그라운드 스레드(`prefetch_preview_meta()`)로 미리 조회합니다.
+6. **팀원 시너지(`teammates`) 기반 선출 코어·뒷라인 예측 (`src/battle_advisor.py`)**:
+   * 선출 6마리 확정 시 `analyze_enemy_preview()`가 상대 엔트리 내부의 `teammates` 교차 대조(양방향 매칭 가중치)로 핵심 시너지 페어·선출 유력 코어를 산출합니다.
+   * 대전 중 이미 등장한 상대 포켓몬(1~2마리)을 기준으로 `predict_enemy_backline()`이 미등장 뒷라인 유력 후보를 실시간 예측하고, 3마리 모두 공개되면 자동 비활성화됩니다.
 
 ---
 
@@ -133,10 +136,10 @@ pochamps-assistant/
 # Windows PowerShell
 $env:PYTHONIOENCODING = "utf-8"
 
-# 1. Step 4 오프라인 단위 테스트 (모의 세션 기반 7개 시나리오)
+# 1. Step 4 오프라인 단위 테스트 (모의 세션 기반 9개 시나리오)
 python test_meta_store.py
 
-# 2. 전체 단위·비전 회귀 테스트 (Step 1~4 전체 31건)
+# 2. 전체 단위·비전 회귀 테스트 (Step 1~4 전체 33건)
 pytest test_step1_calc.py test_step2_data_link.py test_battle_state.py test_party_ocr.py test_step3_1_vision.py test_step3_2_vision.py test_meta_store.py -v
 
 # 3. 실전 배틀 녹화 영상 통합 검증 (메타 요약 + 6케이스 후보 데미지·역추론 필터링)
@@ -145,5 +148,5 @@ python test_step3_3_vision.py tests/battle_play_v4.mp4
 
 * **검증 결과**:
   * `sync_battle_meta.py --top-n 100`: `version=20261125155029000`, 상위 100종 수집 실패 0건, 재실행 시 `up_to_date` 즉시 스킵.
-  * 전체 `pytest`: **31 passed** (`test_meta_store.py` 7건 + 기존 회귀 24건).
+  * 전체 `pytest`: **33 passed** (`test_meta_store.py` 9건 + 기존 회귀 24건).
   * `test_step3_3_vision.py tests/battle_play_v4.mp4`: 6v6 선출, 6개 커맨드 턴, 7건 상태 이벤트 통과 (한카리아스 `#1`, 메가리자몽Y `#8`, 밀로틱 `#68` 메타 및 6케이스 후보 계산 확인).

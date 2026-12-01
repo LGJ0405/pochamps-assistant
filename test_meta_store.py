@@ -76,6 +76,7 @@ def _make_battle_payload(
     items: Optional[List[tuple[str, float]]] = None,
     abilities: Optional[List[tuple[str, float]]] = None,
     moves: Optional[List[tuple[str, float]]] = None,
+    teammates: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     rows: List[Dict[str, Any]] = []
     for idx, sp in enumerate(spreads, start=1):
@@ -134,7 +135,8 @@ def _make_battle_payload(
                 "percentage_value": pct,
             }
         )
-    rows.append({"pokemon": pokemon, "category": "teammate", "rank": 1, "name": "Primarina"})
+    for idx, tm_name in enumerate(teammates or ["Primarina"], start=1):
+        rows.append({"pokemon": pokemon, "category": "teammate", "rank": idx, "name": tm_name})
     return {"pokemon": pokemon, "rows": rows}
 
 
@@ -559,6 +561,128 @@ def test_video_tracker_preview_prefetch_hook():
             adv.close()
 
 
+def _build_synergy_mock_advisor(tmpdir: str) -> BattleAdvisor:
+    cache_path = Path(tmpdir) / "meta_synergy.json"
+    team_specs = [
+        ("Garchomp", "garchomp", 1, ["Charizard", "Primarina", "Mimikyu"]),
+        ("Charizard", "charizard", 8, ["Garchomp", "Mimikyu", "Hippowdon"]),
+        ("Primarina", "primarina", 2, ["Garchomp"]),
+        ("Mimikyu", "mimikyu", 4, ["Charizard"]),
+        ("Milotic", "milotic", 68, ["Scizor"]),
+        ("Scizor", "scizor", 40, []),
+    ]
+    rankings = [
+        {"position": rk, "name": name, "slug": sid, "showdown_id": sid}
+        for name, sid, rk, _ in team_specs
+    ]
+    pokemon = {
+        sid: parse_battle_rows(
+            _make_battle_payload(
+                name,
+                [{"hp": 2, "atk": 32, "spe": 32, "pct": 30.0}],
+                [("Jolly", "Speed", "Sp. Atk", 50.0)],
+                teammates=tms,
+            ),
+            showdown_id=sid,
+            rank=rk,
+            data_version="v_syn",
+        )
+        for name, sid, rk, tms in team_specs
+    }
+    cache_path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "format": "Singles",
+                "data_version": "v_syn",
+                "rankings": rankings,
+                "pokemon": pokemon,
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    return BattleAdvisor(meta_store=BattleMetaStore(cache_path=cache_path, online=False))
+
+
+def test_enemy_preview_synergy_analysis():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        adv = _build_synergy_mock_advisor(tmpdir)
+        try:
+            enemy_6 = ["한카리아스", "리자몽", "누리레느", "따라큐", "밀로틱", "핫삼"]
+            adv.set_enemy_preview_team(enemy_6)
+            brief = adv.analyze_enemy_preview()
+            assert brief.enemy_team_ko == enemy_6
+            assert brief.synergy_pairs
+            top_pair = brief.synergy_pairs[0]
+            assert top_pair.is_mutual is True
+            assert {top_pair.species_a_ko, top_pair.species_b_ko} == {"한카리아스", "리자몽"}
+            assert "한카리아스" in brief.predicted_lead_core
+            assert "리자몽" in brief.predicted_lead_core
+            console_txt = brief.format_console_text()
+            assert "상대 주축 시너지 코어" in console_txt
+            assert "주요 팀원 시너지" in console_txt
+            assert "←" in console_txt  # 역방향 단방향 페어(밀로틱←핫삼 또는 리자몽←따라큐) 화살표 확인
+        finally:
+            adv.close()
+
+
+def test_enemy_backline_prediction_lifecycle():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        adv = _build_synergy_mock_advisor(tmpdir)
+        try:
+            enemy_6 = ["한카리아스", "리자몽", "누리레느", "따라큐", "밀로틱", "핫삼"]
+            adv.set_enemy_preview_team(enemy_6)
+
+            # Turn 1: 한카리아스 1마리 공개 -> 양방향 1순위 시너지인 리자몽이 뒷라인 1위
+            b1 = adv.evaluate_turn(
+                ally_species_ko="한카리아스",
+                enemy_species_ko="한카리아스",
+                ally_cur_hp=185,
+                ally_max_hp=185,
+                enemy_hp_percent=100,
+                turn_index=1,
+            )
+            assert b1.predicted_backline
+            assert b1.predicted_backline[0].species_ko == "리자몽"
+            assert b1.predicted_backline[0].match_directions.get("한카리아스") == "mutual"
+            b1_txt = b1.format_console_text()
+            assert "뒷라인 유력 후보" in b1_txt
+            assert "한카리아스↔#" in b1_txt
+
+            # Turn 2: 리자몽(메가리자몽Y) 2마리째 공개 -> 남은 4마리 중 따라큐 1위
+            b2 = adv.evaluate_turn(
+                ally_species_ko="마스카나",
+                enemy_species_ko="메가리자몽Y",
+                ally_cur_hp=151,
+                ally_max_hp=151,
+                enemy_hp_percent=100,
+                turn_index=2,
+                is_enemy_mega=True,
+            )
+            assert b2.predicted_backline
+            assert len(b2.predicted_backline) == 4
+            assert b2.predicted_backline[0].species_ko == "따라큐"
+
+            # Turn 3: 밀로틱 3마리째 공개 -> 싱글 3마리 모두 확인되어 뒷라인 예측 비활성([])
+            b3 = adv.evaluate_turn(
+                ally_species_ko="마스카나",
+                enemy_species_ko="밀로틱",
+                ally_cur_hp=151,
+                ally_max_hp=151,
+                enemy_hp_percent=100,
+                turn_index=3,
+            )
+            assert b3.predicted_backline == []
+
+            snap = adv.get_battle_snapshot()
+            snap_json = json.dumps(snap, ensure_ascii=False)
+            assert "enemy_preview_team" in snap_json
+            assert snap["revealed_enemy_species"] == ["한카리아스", "리자몽", "밀로틱"]
+        finally:
+            adv.close()
+
+
 if __name__ == "__main__":
     test_showdown_id_mapping_all_species_and_aliases()
     test_parse_battle_rows_and_cache_persistence()
@@ -567,4 +691,6 @@ if __name__ == "__main__":
     test_six_case_dedup_expansion_and_nature_pairing()
     test_deduction_filtering_speed_bulk_and_scarf()
     test_video_tracker_preview_prefetch_hook()
+    test_enemy_preview_synergy_analysis()
+    test_enemy_backline_prediction_lifecycle()
     print("✅ test_meta_store.py 전체 단위 테스트 통과!")

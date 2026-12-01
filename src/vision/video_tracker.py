@@ -587,15 +587,19 @@ class BattleVideoTracker:
             # 선출 화면 최초 확정 시 콜백 호출 및 선택적 메타 프리페치
             if not preview_reported and self.locked_enemy_team and self.locked_ally_team:
                 preview_reported = True
-                self.prefetch_preview_meta(
-                    [r.species_ko for r in self.locked_enemy_team],
-                    async_run=True,
-                )
+                enemy_preview_ko = [r.species_ko for r in self.locked_enemy_team]
+                self.prefetch_preview_meta(enemy_preview_ko, async_run=True)
+                preview_brief = None
+                if self.advisor is not None and hasattr(self.advisor, "set_enemy_preview_team"):
+                    self.advisor.set_enemy_preview_team(enemy_preview_ko)
+                    if hasattr(self.advisor, "analyze_enemy_preview"):
+                        preview_brief = self.advisor.analyze_enemy_preview()
                 if on_event:
                     on_event("preview_locked", {
                         "enemy": list(self.locked_enemy_team),
                         "ally": list(self.locked_ally_team),
                         "timestamp_sec": self.locked_preview_timestamp,
+                        "preview_brief": preview_brief,
                     })
 
             # 교전 중 하단 자막 이벤트 처리 (TRANSITION 또는 BATTLE_ACTIVE)
