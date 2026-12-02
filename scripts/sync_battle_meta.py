@@ -55,7 +55,26 @@ def main() -> int:
         default=None,
         help="사용자 지정 캐시 JSON 경로",
     )
+    parser.add_argument(
+        "--sync-species",
+        action="store_true",
+        help="메타 동기화 전에 신규 입국 포켓몬명을 data/ko_to_en.json에 자동 반영합니다.",
+    )
+    parser.add_argument(
+        "--with-icons",
+        action="store_true",
+        help="--sync-species 사용 시 누락된 미니 아이콘도 함께 다운로드합니다.",
+    )
     args = parser.parse_args()
+
+    if args.sync_species:
+        from scripts.sync_species import sync_species
+
+        sp_res = sync_species(with_icons=args.with_icons, dry_run=False)
+        print(
+            f"포켓몬명 동기화 완료: 신규 {sp_res['added_count']}종 "
+            f"(전체 {sp_res['total_species']}종)"
+        )
 
     cache_path = Path(args.cache_path) if args.cache_path else None
     store = BattleMetaStore(cache_path=cache_path)

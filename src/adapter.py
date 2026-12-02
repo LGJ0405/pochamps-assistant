@@ -25,6 +25,7 @@ _SHOWDOWN_ID_ALIASES = {
     "vivillon": "vivillonfancy",
     "maushold": "mausholdfour",
     "squawkabilly": "squawkabillyyellow",
+    "tatsugiricurly": "tatsugiri",
 }
 
 

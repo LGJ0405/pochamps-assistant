@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -30,6 +31,7 @@ POKEAPI_SLUG_ALIASES: Dict[str, str] = {
     "basculegion": "basculegion-male",
     "basculegion-f": "basculegion-female",
     "gourgeist": "gourgeist-average",
+    "greninja-bond": "greninja-battle-bond",
     "indeedee": "indeedee-male",
     "indeedee-f": "indeedee-female",
     "lycanroc": "lycanroc-midday",
@@ -43,8 +45,10 @@ POKEAPI_SLUG_ALIASES: Dict[str, str] = {
     "mrmime": "mr-mime",
     "mrrime": "mr-rime",
     "palafin": "palafin-zero",
+    "porygon-z": "porygon-z",
     "pyroar": "pyroar-male",
     "squawkabilly": "squawkabilly-green-plumage",
+    "tatsugiri": "tatsugiri-curly",
     "tauros-paldea-aqua": "tauros-paldea-aqua-breed",
     "tauros-paldea-blaze": "tauros-paldea-blaze-breed",
     "tauros-paldea-combat": "tauros-paldea-combat-breed",
@@ -91,10 +95,20 @@ def build_download_tasks() -> List[Tuple[str, int, Optional[int]]]:
         slug = to_asset_slug(en_name)
         api_slug = POKEAPI_SLUG_ALIASES.get(slug, slug)
         poke_id = api_id_map.get(api_slug)
+        base_id: Optional[int] = None
+
+        if poke_id is None:
+            no_mega_slug = re.sub(r"-mega(?:-[xyz])?$", "", slug)
+            if no_mega_slug != slug:
+                no_mega_api = POKEAPI_SLUG_ALIASES.get(no_mega_slug, no_mega_slug)
+                poke_id = api_id_map.get(no_mega_api)
+                if base_id is None:
+                    base_id = poke_id
 
         base_slug = slug.split("-")[0]
         base_api_slug = POKEAPI_SLUG_ALIASES.get(base_slug, base_slug)
-        base_id = api_id_map.get(base_api_slug)
+        if base_id is None:
+            base_id = api_id_map.get(base_api_slug)
 
         if poke_id is None:
             if base_id is not None:
@@ -133,17 +147,15 @@ def download_single_icon(
     if base_poke_id and base_poke_id != poke_id:
         candidate_ids.append(base_poke_id)
 
-    icon_urls: List[str] = []
-    for pid in candidate_ids:
-        icon_urls.extend([
-            f"https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-ix/champions/icons/{pid}.png",
-            f"https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-viii/sword-shield/icons/{pid}.png",
-        ])
+    icon_urls: List[str] = [
+        f"https://raw.githubusercontent.com/PokeAPI/sprites/master/sprites/pokemon/versions/generation-ix/champions/icons/{pid}.png"
+        for pid in candidate_ids
+    ]
 
     with requests.Session() as session:
         raw_icon_bytes = _download_image_bytes(session, icon_urls)
         if not raw_icon_bytes:
-            return (slug, False, f"미니 아이콘 다운로드 실패 (id={poke_id})")
+            return (slug, False, "champions 공식 아이콘 미등록")
 
         try:
             with Image.open(io.BytesIO(raw_icon_bytes)) as ic_img:
@@ -161,6 +173,7 @@ def main(force: bool = False) -> None:
     print(f"🚀 포챔스 미니 아이콘 다운로드 시작 (대상: {len(tasks)}종, 병렬 스레드: 16)...")
     success_count = 0
     cached_count = 0
+    missing_official: List[str] = []
     failures = []
 
     with ThreadPoolExecutor(max_workers=16) as executor:
@@ -176,13 +189,20 @@ def main(force: bool = False) -> None:
                     cached_count += 1
                 if idx % 50 == 0 or idx == len(tasks):
                     print(f"   [{idx:3d}/{len(tasks)}] 완료 (최근: {slug}.png - {msg})")
+            elif msg == "champions 공식 아이콘 미등록":
+                missing_official.append(slug)
             else:
                 failures.append((slug, msg))
                 print(f"   [{idx:3d}/{len(tasks)}] ❌ {slug}: {msg}")
 
     print("\n============================================================")
-    print(f"✅ 미니 아이콘 다운로드 요약: 성공 {success_count}/{len(tasks)} (캐시: {cached_count}, 신규: {success_count - cached_count})")
+    print(
+        f"✅ 미니 아이콘 다운로드 요약: 성공 {success_count}/{len(tasks)} "
+        f"(캐시: {cached_count}, 신규: {success_count - cached_count}, 미등록 대기: {len(missing_official)}종)"
+    )
     print(f"   - 저장 경로: {ICONS_DIR} ({len(list(ICONS_DIR.glob('*.png')))}개 파일)")
+    if missing_official:
+        print(f"   - 공식 포챔스 아이콘 미출시 대기: {len(missing_official)}종 (예: {', '.join(missing_official[:5])})")
     print("============================================================")
 
     if failures:

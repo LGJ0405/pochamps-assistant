@@ -22,6 +22,36 @@ const readline = require("readline");
 // 0세대: 포켓몬 챔피언스 (Champions) 모드 기본 (실수치 66 분배 체계)
 const DEFAULT_GEN = 0;
 
+function wrapGenTable(primary, fallback) {
+  return {
+    get(id) {
+      return primary.get(id) || fallback.get(id);
+    },
+    [Symbol.iterator]() {
+      return primary[Symbol.iterator]();
+    },
+  };
+}
+
+let _cachedPatchedGen0 = null;
+function getGen(genNum) {
+  const num = genNum !== undefined ? genNum : DEFAULT_GEN;
+  if (num !== 0) {
+    return Generations.get(num);
+  }
+  if (!_cachedPatchedGen0) {
+    const g0 = Generations.get(0);
+    const g9 = Generations.get(9);
+    const patched = Object.create(g0);
+    patched.species = wrapGenTable(g0.species, g9.species);
+    patched.moves = wrapGenTable(g0.moves, g9.moves);
+    patched.abilities = wrapGenTable(g0.abilities, g9.abilities);
+    patched.items = wrapGenTable(g0.items, g9.items);
+    _cachedPatchedGen0 = patched;
+  }
+  return _cachedPatchedGen0;
+}
+
 // 메가진화 폼 -> 메가스톤 역참조 맵 구축
 const MEGA_FORM_TO_STONE = {};
 if (MEGA_STONES) {
@@ -57,8 +87,7 @@ function buildPokemon(gen, data) {
  * 데미지 계산 실행
  */
 function runCalc(request) {
-  const genNum = request.gen !== undefined ? request.gen : DEFAULT_GEN;
-  const gen = Generations.get(genNum);
+  const gen = getGen(request.gen);
 
   const attacker = buildPokemon(gen, request.attacker);
   const defender = buildPokemon(gen, request.defender);
@@ -134,8 +163,7 @@ function runCalc(request) {
  * 종족 공식 메타데이터(특성, 메가스톤, 타입) 조회
  */
 function runSpeciesInfo(request) {
-  const genNum = request.gen !== undefined ? request.gen : DEFAULT_GEN;
-  const gen = Generations.get(genNum);
+  const gen = getGen(request.gen);
   const p = new Pokemon(gen, request.species, { level: 50 });
   return {
     ok: true,
@@ -152,8 +180,7 @@ function runSpeciesInfo(request) {
  * 메가스톤(item)과 기본 종족(species)으로부터 메가진화 폼 및 특성 조회
  */
 function runMegaByStone(request) {
-  const genNum = request.gen !== undefined ? request.gen : DEFAULT_GEN;
-  const gen = Generations.get(genNum);
+  const gen = getGen(request.gen);
   const item = request.item || "";
   const formMap = (MEGA_STONES && MEGA_STONES[item]) || null;
   if (!formMap) {
