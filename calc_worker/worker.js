@@ -33,6 +33,17 @@ function wrapGenTable(primary, fallback) {
   };
 }
 
+// @smogon/calc 0.12.0 Champions(Gen 0) 미반영 종족 특성 보정
+const GEN0_SPECIES_ABILITY_OVERRIDES = {
+  tatsugiricurlymega: "Special Order",
+  tatsugiridroopymega: "Special Order",
+  tatsugiristretchymega: "Special Order",
+};
+
+const GEN0_CUSTOM_ABILITIES = {
+  specialorder: { kind: "Ability", id: "specialorder", name: "Special Order" },
+};
+
 let _cachedPatchedGen0 = null;
 function getGen(genNum) {
   const num = genNum !== undefined ? genNum : DEFAULT_GEN;
@@ -43,9 +54,28 @@ function getGen(genNum) {
     const g0 = Generations.get(0);
     const g9 = Generations.get(9);
     const patched = Object.create(g0);
-    patched.species = wrapGenTable(g0.species, g9.species);
+    const baseSpecies = wrapGenTable(g0.species, g9.species);
+    const baseAbilities = wrapGenTable(g0.abilities, g9.abilities);
+    patched.species = {
+      get(id) {
+        const sp = baseSpecies.get(id);
+        const override = GEN0_SPECIES_ABILITY_OVERRIDES[id];
+        if (!sp || !override) return sp;
+        return { ...sp, abilities: { ...(sp.abilities || {}), 0: override } };
+      },
+      [Symbol.iterator]() {
+        return baseSpecies[Symbol.iterator]();
+      },
+    };
     patched.moves = wrapGenTable(g0.moves, g9.moves);
-    patched.abilities = wrapGenTable(g0.abilities, g9.abilities);
+    patched.abilities = {
+      get(id) {
+        return baseAbilities.get(id) || GEN0_CUSTOM_ABILITIES[id];
+      },
+      [Symbol.iterator]() {
+        return baseAbilities[Symbol.iterator]();
+      },
+    };
     patched.items = wrapGenTable(g0.items, g9.items);
     _cachedPatchedGen0 = patched;
   }
@@ -79,8 +109,20 @@ function buildPokemon(gen, data) {
     status: data.status,
     curHP: data.curHP,
   };
+  if (data.abilityOn !== undefined) {
+    opts.abilityOn = data.abilityOn;
+  }
 
   return new Pokemon(gen, data.species, opts);
+}
+
+/**
+ * Champions(Gen 0) 미구현 등장 시 랭크업 특성 보정
+ */
+function applyCustomEntryAbilities(pokemon, data) {
+  if (pokemon.hasAbility("Special Order") && data?.abilityOn !== false) {
+    pokemon.boosts.spa = Math.min(6, (pokemon.boosts.spa || 0) + 1);
+  }
 }
 
 /**
@@ -91,10 +133,30 @@ function runCalc(request) {
 
   const attacker = buildPokemon(gen, request.attacker);
   const defender = buildPokemon(gen, request.defender);
+  applyCustomEntryAbilities(attacker, request.attacker);
+  applyCustomEntryAbilities(defender, request.defender);
   const move = new Move(gen, request.move, request.moveOptions || undefined);
   const field = request.field ? new Field(request.field) : new Field();
 
+  // Champions(Gen 0) 독폭주(Toxic Boost): 독/맹독 상태 + 물리 기술 시 2배(8192/4096)
+  const applyGen0ToxicBoost =
+    gen.num === 0 &&
+    attacker.hasAbility("Toxic Boost") &&
+    attacker.hasStatus("psn", "tox") &&
+    move.category === "Physical";
+  if (applyGen0ToxicBoost) {
+    attacker.ability = "Huge Power";
+  }
+
   const result = calculate(gen, attacker, defender, move, field);
+
+  if (applyGen0ToxicBoost) {
+    attacker.ability = "Toxic Boost";
+    result.attacker.ability = "Toxic Boost";
+    if (result.rawDesc && result.rawDesc.attackerAbility === "Huge Power") {
+      result.rawDesc.attackerAbility = "Toxic Boost";
+    }
+  }
 
   // 0배 무효 상성 체크 (damage가 0이거나 모든 난수가 0인 경우)
   const isZero = Array.isArray(result.damage)
